@@ -1,3 +1,21 @@
+## This fork
+
+This is [ludios/postgres](https://github.com/ludios/postgres), a fork of [porsager/postgres](https://github.com/porsager/postgres). It branched from upstream's `master` of 1 November 2026, three days after upstream released 4.0.0, and its API is upstream's apart from what this section lists. `npm install postgres` installs upstream, not this fork.
+
+What this fork improves on upstream 4.1.1:
+
+- **The source is TypeScript**, checked with `strict: true`. Upstream's source is JavaScript.
+- **[Logging](#logging)** through [LogTape](https://logtape.org): connection attempts that failed, connections that were lost, requests that wait for a connection, slow queries, and handlers of yours that threw. Nothing is printed until the application configures LogTape. Upstream has only the `debug` callback.
+- **Every option is checked.** `postgres()` throws on a malformed or misspelt value, with an error that names the option and says where its value came from (the options object, the url or an environment variable). Upstream keeps `?connect_timeout=30s` as `NaN`, which turns the timeout off, and takes `?prepare=0` and `PGPREPARE=false` as on. `sslnegotiation: 'direct'` throws too unless `ssl` is a value that always encrypts; given `sslnegotiation: 'direct'` and no `ssl`, upstream connects without TLS.
+- **Fixes**, by kind:
+  - **Canceling and COPY.** `query.cancel()` stops a COPY that is streaming; upstream's `cancel()` does not stop it, and its promise never settles. A COPY has its connection to itself until it has finished, so the pool's other queries don't wait behind a COPY that is read slowly.
+  - **`sql.listen`** on a pool with custom types given by name, after `sql.end()`, and with an `onlisten` that throws.
+  - **Timeouts longer than 24.8 days**, the longest that `setTimeout` can wait. On Node.js, upstream's timer fires after 1 ms, so an `idle_timeout` or `max_lifetime` of 30 days closes each connection at once.
+  - **Names that JavaScript objects already have**, such as `constructor`, `toString` and `name`, as the name of a table or function next to a `sql()` helper, of a custom type, or of a url parameter.
+- **Tests** run with vitest, on PostgreSQL servers that the suite starts itself, and include property tests with fast-check.
+
+What upstream 4.1.1 has and this fork does not: `query_timeout`, `cancel_timeout`, `sql.batch`, `sql.identifier`, `.parsers()`, `eager_types`, reading the `sslrootcert`, `sslcert` and `sslkey` files that a url names, and Node.js 18 and 20. This fork has also removed the casing transforms (`postgres.camel` and the others; see [Upgrading from v3](#upgrading-from-v3)).
+
 <img align="left" width="440" height="180" alt="Fastest full PostgreSQL nodejs client" src="https://raw.githubusercontent.com/porsager/postgres/master/postgresjs.svg?sanitize=true">
 
 - 🚀 Fastest full-featured PostgreSQL client
