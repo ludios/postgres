@@ -37,7 +37,7 @@ What upstream 4.1.1 has and this fork does not: `query_timeout`, `cancel_timeout
 $ npm install postgres
 ```
 
-Postgres.js needs Node.js 22 or later, Bun, or Cloudflare Workers. Deno runs it through its Node.js compatibility. It is an ES module with no dependencies.
+Postgres.js needs Node.js 22 or later, Bun, or Cloudflare Workers. Deno runs it through its Node.js compatibility. It is an ES module with one dependency, [LogTape](https://logtape.org), through which it [logs](#logging).
 
 > **Upgrading from v3?** The API is the same apart from a short list of changes. Read [Upgrading from v3](#upgrading-from-v3) first: parameter types are now decided by the server, which changes how a `Date` is written to `timestamp` and `date` columns outside UTC.
 
