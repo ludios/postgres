@@ -1,16 +1,21 @@
 ## This fork
 
-This is [ludios/postgres](https://github.com/ludios/postgres), a fork of [porsager/postgres](https://github.com/porsager/postgres). It branched from upstream's `master` of 1 November 2026, three days after upstream released 4.0.0, and its API is upstream's apart from what this section lists. `npm install postgres` installs upstream, not this fork.
+This is [ludios/postgres](https://github.com/ludios/postgres), a fork of [porsager/postgres](https://github.com/porsager/postgres). It branched from upstream's `master` of 1 November 2026, three days after upstream released 4.0.0, and its API is upstream's apart from what this section lists.
 
 What this fork improves on upstream 4.1.1:
 
 - **The source is TypeScript**, checked with `strict: true`. Upstream's source is JavaScript.
 - **[Logging](#logging)** through [LogTape](https://logtape.org): connection attempts that failed, connections that were lost, requests that wait for a connection, slow queries, and handlers of yours that threw. Nothing is printed until the application configures LogTape. Upstream has only the `debug` callback.
-- **Every option is checked.** `postgres()` throws on a malformed or misspelt value, with an error that names the option and says where its value came from (the options object, the url or an environment variable). Upstream keeps `?connect_timeout=30s` as `NaN`, which turns the timeout off, and takes `?prepare=0` and `PGPREPARE=false` as on. `sslnegotiation: 'direct'` throws too unless `ssl` is a value that always encrypts; given `sslnegotiation: 'direct'` and no `ssl`, upstream connects without TLS.
-- **Fixes**, by kind:
-  - **Canceling and COPY.** `query.cancel()` stops a COPY that is streaming; upstream's `cancel()` does not stop it, and its promise never settles. A COPY has its connection to itself until it has finished, so the pool's other queries don't wait behind a COPY that is read slowly.
-  - **`sql.listen`** on a pool with custom types given by name, after `sql.end()`, and with an `onlisten` that throws.
+- **Every option is checked.** `postgres()` throws on a malformed or misspelt value, with an error that names the option and says where its value came from (the options object, the url or an environment variable). Upstream keeps `?connect_timeout=30s` as `NaN`, which turns the timeout off, and takes `?prepare=0` and `PGPREPARE=false` as on. `sslnegotiation: 'direct'` throws too unless `ssl` is a value that always encrypts; given `sslnegotiation: 'direct'` and no `ssl`, upstream connects without TLS. Over a Unix-domain socket, `ssl: 'require'` connects without TLS, as in libpq; upstream rejects with `SSL_NOT_SUPPORTED`.
+- **Fixes.** Each kind below was checked against upstream 4.1.1, most of them by running this fork's regression tests on it:
+  - **Canceling.** A cancel request that reaches the server after its query has finished cannot cancel the next query on that connection. The promise of `query.cancel()` always settles, also when the cancel request fails or times out, or when the connection of its query closes.
+  - **COPY.** `query.cancel()` stops a COPY that is streaming; upstream's `cancel()` does not stop it, and its promise never settles. Destroying a `copy ... to stdout` stream outside a transaction makes the server stop the COPY, instead of letting it send the rest. A COPY has its connection to itself until it has finished, so the pool's other queries don't wait behind a COPY that is read slowly.
+  - **`sql.listen`** while it reconnects (one chain of retries, one `onlisten` call per listener, and no retry after the last `unlisten()`), on a pool with custom types given by name, after `sql.end()`, and with an `onlisten` that throws.
+  - **Errors.** Queries that fail together each get an error of their own, with their own `query` and `parameters`, also on a reserved connection, in a transaction whose connection drops, and when `sql.end()` rejects the queries that wait for a connection.
+  - **Cursors and reserved connections.** A cursor whose callback rejects with no value rejects too; upstream's resolves, so its transaction commits. A `describe()` on a reserved connection that has been released rejects; upstream runs it.
+  - **Queries and pools that never finish.** With `max_pipeline: 0`, a query that waits for a busy connection runs once the connection is free; upstream never runs it. `sql.end()` resolves after a custom type given by name was not found.
   - **Timeouts longer than 24.8 days**, the longest that `setTimeout` can wait. On Node.js, upstream's timer fires after 1 ms, so an `idle_timeout` or `max_lifetime` of 30 days closes each connection at once.
+  - **Tracing.** An empty query (`sql.unsafe('')`) runs while `postgres:query` has a subscriber; upstream throws an uncaught `TypeError`. The pool publishes `idle` only for a connection that has nothing left to do, and an error in `close` only when the connection did not close in an orderly way.
   - **Names that JavaScript objects already have**, such as `constructor`, `toString` and `name`, as the name of a table or function next to a `sql()` helper, of a custom type, or of a url parameter.
 - **Tests** run with vitest, on PostgreSQL servers that the suite starts itself, and include property tests with fast-check.
 
