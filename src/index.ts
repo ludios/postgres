@@ -1378,10 +1378,29 @@ function parse_url(url: unknown) {
 			username: decode(colon === -1 ? userinfo : userinfo.slice(0, colon)),
 			password: colon === -1 ? "" : decode(userinfo.slice(colon + 1)),
 			pathname: decode(tail.pathname),
-			searchParams: tail.searchParams,
+			searchParams: parameters(tail.search.slice(1)),
 		},
 		targets: authority.slice(at + 1) ? split(authority.slice(at + 1), decode) : [],
 	};
+}
+
+/**
+ * @param search - the query of a url, after its "?"
+ * @returns its parameters by name, the last of each name, decoded as libpq decodes them: a percent
+ *          escape is its character, and a "+" stays a "+" (and does not become a space, as in a form)
+ */
+function parameters(search: string) {
+	const x = new Map<string, string>();
+	for (const parameter of search.split("&")) {
+		if (parameter) {
+			const eq = parameter.indexOf("=");
+			x.set(
+				decode(eq === -1 ? parameter : parameter.slice(0, eq)),
+				eq === -1 ? "" : decode(parameter.slice(eq + 1)),
+			);
+		}
+	}
+	return x;
 }
 
 function decode(x: string) {

@@ -123,6 +123,20 @@ test("user, password and dbname in the query override the rest of a url", async 
 	]);
 });
 
+test("The query of a url is decoded as libpq decodes it, so a + stays a +", async () => {
+	expect(parsed("postgres://h?user=a+b&password=p+%2B%25&dbname=d%C3%A9")).toEqual([
+		["h"],
+		[5432],
+		"a+b",
+		"p++%",
+		"dé",
+		null,
+	]);
+	expect(
+		postgres("postgres://h/db?application_name=my+app", { max: 1 }).options.connection,
+	).toEqual({ application_name: "my+app" });
+});
+
 test("Options override user, password and dbname in the query of a url", async () => {
 	expect(
 		parsed("postgres://h?user=u&password=p&dbname=d", {
