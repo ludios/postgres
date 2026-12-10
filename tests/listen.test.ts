@@ -1,4 +1,5 @@
 import { expect, test } from "vitest";
+import { log_records } from "./helpers.ts";
 import {
 	postgres,
 	options,
@@ -557,11 +558,14 @@ test("unlisten() while a LISTEN is sent again to a server that doesn't answer re
 	const { state, unlisten } = await sql.listen("test", () => {});
 	await terminate(state.pid);
 	await until(() => proxy.connections.length === 2);
+	const records = await log_records();
 	const start = Date.now();
 	const result = await unlisten().then(
 		() => "resolved",
 		(e) => e.code,
 	);
-	// Without waiting for the connection attempt that connect_timeout would end
+	// Without waiting for the connection attempt that connect_timeout would end, and without
+	// warning that the listener connection's pool failed to end
 	expect([result, Date.now() - start < 500]).toEqual(["resolved", true]);
+	expect(records.filter((x) => x.level === "warning" || x.level === "error")).toEqual([]);
 });

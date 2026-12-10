@@ -28,7 +28,7 @@ type Body = (sql: any) => unknown;
 /**
  * A channel that the pool listens on: its `listeners`; its `state`, the connection's `{ pid, secret }`,
  * which is one object for the channel's lifetime, so that a listener sees reconnects in it; `result`,
- * the promise of the latest LISTEN; `listening`, whether that LISTEN succeeded, and onclose() has not
+ * the promise of the latest LISTEN, and `query`, that LISTEN; `listening`, whether it succeeded, and onclose() has not
  * seen the listener connection close since; `retries`, how many of the LISTENs that relisten() sent
  * have failed in a row; and `timer`, the timer of the next retry of a failed LISTEN, if one is pending.
  */
@@ -36,6 +36,7 @@ type Channel = {
 	listeners: Set<Listener>;
 	state: { pid?: number; secret?: number };
 	result: Promise<unknown> | null;
+	query: { cancel(): Promise<unknown> } | null;
 	listening: boolean;
 	retries: number;
 	timer: Timer | null;
@@ -652,9 +653,11 @@ function Listen(options: Options) {
 	 * @returns the LISTEN's result, once `channel` has recorded the success (also `channel.result`)
 	 */
 	function send_listen(channel: Channel, name: string) {
-		const x = connection();
+		const x = connection(),
+			query = x`listen ${x.unsafe(identifier(name))}`;
 		channel.listening = false;
-		const sent = x`listen ${x.unsafe(identifier(name))}`.then((result) => {
+		channel.query = query;
+		const sent = query.then((result) => {
 			channel.listening = true;
 			Object.assign(channel.state, result.state);
 			return result;
@@ -811,8 +814,12 @@ function Listen(options: Options) {
 		}
 		if (channel_by_name.size === 0 && sql === x) {
 			sql = null;
-			// At once: no channel needs what is in flight, and a connection attempt to a server that
-			// doesn't answer would otherwise hold unlisten() until connect_timeout
+			// At once, since nothing needs the connection now: an attempt to connect again, to a server
+			// that doesn't answer, would hold unlisten() until connect_timeout. The channel's LISTEN,
+			// which may wait for that attempt, is canceled first, so that the end doesn't fail it
+			if (!channel.listening && channel.query) {
+				void channel.query.cancel();
+			}
 			await x.end({ timeout: 0 });
 		}
 	}
@@ -823,6 +830,7 @@ function Listen(options: Options) {
 			listeners: new Set(),
 			state: {},
 			result: null,
+			query: null,
 			listening: false,
 			retries: 0,
 			timer: null,
