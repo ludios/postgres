@@ -317,6 +317,23 @@ test("A typed value keeps its own serializer when the server types the other par
 	expect(xs).toEqual(Array(12).fill('"x"'));
 });
 
+test("A number for a timestamptz, timestamp or date parameter is milliseconds since 1970 (#1324)", async () => {
+	const n = Date.parse("2026-11-13T11:28:43.252Z"),
+		is = (q: Promise<Row[]>) =>
+			q.then(
+				([row]) => row.x,
+				(e) => e.code,
+			);
+	await using inferring = postgres({ ...options, infer: true });
+	expect([
+		await is(sql`select ${n} = '2026-11-13T11:28:43.252Z'::timestamptz as x`),
+		await is(sql`select ${n} = '2026-11-13T11:28:43.252Z'::timestamptz as x`),
+		await is(sql`select ${n}::timestamp = '2026-11-13 11:28:43.252'::timestamp as x`),
+		await is(sql`select ${n} = '2026-11-13'::date as x`),
+		await is(inferring`select ${n} = '2026-11-13T11:28:43.252Z'::timestamptz as x`),
+	]).toEqual([true, true, true, true, true]);
+});
+
 test("Date before year 100", async () => {
 	await using sql = postgres({ ...options, connection: { TimeZone: "UTC" } });
 	const [{ x }] = await sql`select '0050-06-15 12:30:00+00'::timestamptz as x`;

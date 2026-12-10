@@ -208,7 +208,7 @@ const users = await sql`
 
 ### Parameter types
 
-The server decides the type of every parameter from the query, as with libpq and `psql`, and each value is written for the type the server asked for. A `Date` for a `timestamptz` or `timestamp` column is stored as the instant it is, a `timestamp` is read back as UTC, and a string such as `'true'` for a `boolean` is read by the server.
+The server decides the type of every parameter from the query, as with libpq and `psql`, and each value is written for the type the server asked for. A `Date` for a `timestamptz` or `timestamp` column is stored as the instant it is, as is a number, which counts milliseconds since 1970 (`Date.now()`); a `timestamp` is read back as UTC, and a string such as `'true'` for a `boolean` is read by the server.
 
 Where the query doesn't decide the type, such as a value in the select list or an argument to an overloaded function like `date_trunc`, the server reads the value as text or asks for a cast. A cast always decides:
 

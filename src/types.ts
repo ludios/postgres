@@ -316,7 +316,11 @@ const shaped_types = {
 		...types.boolean,
 		serialize: shaped((x) => typeof x === "boolean", types.boolean.serialize),
 	},
-	date: { ...types.date, serialize: shaped((x) => x instanceof Date, types.date.serialize) },
+	// A number is the milliseconds since the epoch, as v3 wrote it
+	date: {
+		...types.date,
+		serialize: shaped((x) => x instanceof Date || typeof x === "number", types.date.serialize),
+	},
 	bytea: {
 		...types.bytea,
 		serialize: shaped((x) => x instanceof Uint8Array, types.bytea.serialize),
