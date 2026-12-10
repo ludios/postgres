@@ -542,3 +542,26 @@ test("A failed LISTEN of a listen() that joins a retrying channel counts as one 
 	const error = await sql.listen("test", () => {}).catch((e) => e.code);
 	expect([dropped, error, counts, pending.size]).toEqual([2, "CONNECTION_CLOSED", [1, 2], 1]);
 });
+
+test("unlisten() while a LISTEN is sent again to a server that doesn't answer resolves (#1359)", async () => {
+	// Forwards nothing from the connections after the first, so that the LISTEN sent again on
+	// reconnecting stays in flight until connect_timeout
+	await using proxy = await proxy_to_server({ from_client: (_x, c) => c.number >= 2 });
+	await using sql = postgres({
+		...options,
+		host: proxy.host,
+		port: proxy.port,
+		backoff: () => 0.1,
+		connect_timeout: 1,
+	});
+	const { state, unlisten } = await sql.listen("test", () => {});
+	await terminate(state.pid);
+	await until(() => proxy.connections.length === 2);
+	const start = Date.now();
+	const result = await unlisten().then(
+		() => "resolved",
+		(e) => e.code,
+	);
+	// Without waiting for the connection attempt that connect_timeout would end
+	expect([result, Date.now() - start < 500]).toEqual(["resolved", true]);
+});

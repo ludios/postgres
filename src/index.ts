@@ -670,6 +670,13 @@ function Listen(options: Options) {
 				if (closing) {
 					return;
 				}
+				if (!channel_by_name.has(name)) {
+					// Its last listener left while this LISTEN was in flight, and retire() sent no
+					// UNLISTEN, which would have waited for it. A new channel of the same name would
+					// want this LISTEN.
+					void unlisten_quietly(name);
+					return;
+				}
 				log.listen.debug("listening on channel {channel} at {target} again", {
 					channel: name,
 					target: where,
@@ -739,14 +746,40 @@ function Listen(options: Options) {
 	}
 
 	/**
+	 * Sends UNLISTEN for a channel on the listener connection, if it has one. A failure, as when the
+	 * connection is lost, which ends every LISTEN anyway, is only logged.
+	 * @param name - the channel's name
+	 */
+	async function unlisten_quietly(name: string) {
+		const x = sql;
+		if (closing || !x) {
+			return;
+		}
+		try {
+			await x`unlisten ${x.unsafe(identifier(name))}`;
+			log.listen.debug(
+				"stopped listening on channel {channel} at {target}: its last listener left",
+				{ channel: name, target: where },
+			);
+		} catch (error) {
+			log.listen.debug("UNLISTEN {channel} at {target} failed: {reason}", {
+				channel: name,
+				target: where,
+				reason: reason(error),
+				error,
+			});
+		}
+	}
+
+	/**
 	 * Forgets a channel that has no listeners left, and ends the listener connection if no channel
-	 * remains.
+	 * remains. The server gets an UNLISTEN only if the channel's latest LISTEN succeeded on the
+	 * connection that is open: a LISTEN that failed, or that a lost connection ended, left nothing to
+	 * UNLISTEN, and one in flight is followed by an UNLISTEN once it succeeds (see relisten()).
 	 * @param channel - the channel
 	 * @param name - the channel's name
-	 * @param failed - whether the channel's latest LISTEN failed, so that the server has nothing to
-	 *   UNLISTEN, and a retry of the LISTEN may be pending
 	 */
-	async function retire(channel: Channel, name: string, failed: boolean) {
+	async function retire(channel: Channel, name: string) {
 		if (channel_by_name.get(name) === channel) {
 			channel_by_name.delete(name);
 		}
@@ -764,23 +797,14 @@ function Listen(options: Options) {
 			return;
 		}
 
-		if (!failed) {
-			await x`unlisten ${x.unsafe(identifier(name))}`.catch((e) => {
-				if (!String(e.code).startsWith("CONNECTION_")) {
-					throw e;
-				}
-			});
-			log.listen.debug(
-				"stopped listening on channel {channel} at {target}: its last listener left",
-				{
-					channel: name,
-					target: where,
-				},
-			);
+		if (channel.listening) {
+			await unlisten_quietly(name);
 		}
 		if (channel_by_name.size === 0 && sql === x) {
 			sql = null;
-			await x.end();
+			// At once: no channel needs what is in flight, and a connection attempt to a server that
+			// doesn't answer would otherwise hold unlisten() until connect_timeout
+			await x.end({ timeout: 0 });
 		}
 	}
 
@@ -838,7 +862,7 @@ function Listen(options: Options) {
 		} catch (error) {
 			channel.listeners.delete(listener);
 			if (channel.listeners.size === 0) {
-				await retire(channel, name, true);
+				await retire(channel, name);
 			}
 			throw error;
 		}
@@ -860,8 +884,7 @@ function Listen(options: Options) {
 				return;
 			}
 
-			// A pending retry means that the latest LISTEN failed
-			await retire(channel, name, channel.timer !== null);
+			await retire(channel, name);
 		}
 	}
 }
