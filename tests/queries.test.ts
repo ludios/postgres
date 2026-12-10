@@ -262,11 +262,17 @@ test("Too many parameters in a pipelined query rejects only that query", async (
 
 test("Parameter failing to serialize in a pipelined cursor rejects only that query", async () => {
 	await using sql = postgres(options);
+	// Untyped, so that it fails to serialize once the server has described the parameter
+	const unserializable = {
+		toJSON() {
+			throw new Error("unserializable");
+		},
+	};
 	await sql`select 1`;
 	const results = await Promise.all(
 		[
 			sql`select pg_sleep(0.1), 1 as x`,
-			sql`select ${new Date(NaN)}::timestamptz as x`.cursor(() => {}),
+			sql`select ${unserializable}::text as x`.cursor(() => {}),
 			sql`select 3 as x`,
 		].map((x) =>
 			x.then(
@@ -276,7 +282,7 @@ test("Parameter failing to serialize in a pipelined cursor rejects only that que
 		),
 	);
 	const after = (await sql`select 4 as x`)[0].x;
-	expect([...results, after]).toEqual([1, "RangeError", 3, 4]);
+	expect([...results, after]).toEqual([1, "Error", 3, 4]);
 });
 
 test("Cancel piped query with a query piped behind it", async () => {

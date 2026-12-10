@@ -512,13 +512,19 @@ test("Undefined value aborts a pipelined transaction on a reserved connection", 
 
 test("Parameter failing to serialize aborts a pipelined transaction on a reserved connection", async () => {
 	await using sql = postgres(options);
+	// Untyped, so that it fails to serialize once the server has described the parameter
+	const unserializable = {
+		toJSON() {
+			throw new Error("unserializable");
+		},
+	};
 	await sql`create table test (x int)`;
 	using reserved = await sql.reserve();
 	const results = await Promise.all(
 		[
 			reserved`begin`,
 			reserved`insert into test values (1)`,
-			reserved`select ${new Date(NaN)}::timestamptz as x`,
+			reserved`select ${unserializable}::text as x`,
 			reserved`insert into test values (2)`,
 			reserved`commit`,
 		].map((x) =>
@@ -530,7 +536,7 @@ test("Parameter failing to serialize aborts a pipelined transaction on a reserve
 	);
 	reserved.release();
 	const count = (await sql`select count(*)::int from test`)[0].count;
-	expect([...results, count]).toEqual(["BEGIN", "INSERT", "RangeError", "25P02", "ROLLBACK", 0]);
+	expect([...results, count]).toEqual(["BEGIN", "INSERT", "Error", "25P02", "ROLLBACK", 0]);
 });
 
 test("Does not reject leftover begin onclose after commit", async () => {
