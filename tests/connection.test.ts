@@ -722,30 +722,38 @@ test("Query runs on a new connection if the backend dies while fetching array ty
 	expect([x, unhandled, killed]).toEqual([1, 0, true]);
 });
 
-test("A type load whose backend is terminated is read again, so arrays of custom types parse (#1351)", async () => {
+test("A type load that a FATAL error ends is read again, so arrays of custom types parse (#1351)", async () => {
 	await sql`create type test_mood as enum ('ok', 'sad')`;
 	await using _drop = defer(() => sql`drop type test_mood`);
-	let killed = 0;
-	await using proxy = await proxy_to_server({
-		from_client: (x, c) => {
-			if (!killed && x.includes("pg_type")) {
-				killed++;
-				c.server.destroy();
-				c.client.end(error_response("FATAL", "57P01"));
-				return true;
-			}
-			return false;
-		},
-	});
-	await using pool = postgres({
-		...options,
-		host: proxy.host,
-		port: proxy.port,
-		max: 1,
-		backoff: () => 0.1,
-	});
-	const [{ m }] = await pool`select '{ok,sad}'::test_mood[] as m`;
-	expect([m, killed]).toEqual([["ok", "sad"], 1]);
+	const results = [];
+	// A terminated backend, and a FATAL error of a class that says nothing of the connection
+	for (const code of ["57P01", "XX000"]) {
+		let killed = 0;
+		await using proxy = await proxy_to_server({
+			from_client: (x, c) => {
+				if (!killed && x.includes("pg_type")) {
+					killed++;
+					c.server.destroy();
+					c.client.end(error_response("FATAL", code));
+					return true;
+				}
+				return false;
+			},
+		});
+		await using pool = postgres({
+			...options,
+			host: proxy.host,
+			port: proxy.port,
+			max: 1,
+			backoff: () => 0.1,
+		});
+		const [{ m }] = await pool`select '{ok,sad}'::test_mood[] as m`;
+		results.push([m, killed]);
+	}
+	expect(results).toEqual([
+		[["ok", "sad"], 1],
+		[["ok", "sad"], 1],
+	]);
 });
 
 test("Clean closes during startup reject queries and reserves instead of reconnecting forever", async () => {

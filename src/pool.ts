@@ -1706,10 +1706,10 @@ function usable(c: Pooled) {
 
 /**
  * @returns whether `error`, which failed a query, is the server's answer to it, and not the end of
- * its connection: a connection exception (class 08) or a shutdown (class 57P) is the latter
+ * its session: a FATAL or PANIC error is the latter, as when the backend was terminated (57P01)
  */
 function answered(error: unknown) {
-	return error instanceof PostgresError && !/^(08|57P)/.test(error.code);
+	return error instanceof PostgresError && error.severity !== "FATAL" && error.severity !== "PANIC";
 }
 
 function ended(lease: Lease) {
