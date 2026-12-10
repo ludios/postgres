@@ -1,7 +1,7 @@
 import { expect, test } from "vitest";
 import type { ISql, TransactionSql, Row } from "../types/index.js";
 import type { Failure } from "../src/errors.ts";
-import { postgres, sql, options, delay } from "./setup.ts";
+import { postgres, sql, options, delay, terminate, proxy_to_server } from "./setup.ts";
 
 test("forEach", async () => {
 	let result;
@@ -604,4 +604,70 @@ test("A cursor gets the rows of a command whose tag has no row count", async () 
 		batches.push(rows);
 	});
 	expect(batches.length).toBe(1);
+});
+
+test("An async iterator cursor rejects when its connection is terminated between batches (#1330)", async () => {
+	let closed!: () => void;
+	const onclose = new Promise<void>((r) => (closed = r));
+	await using sql = postgres({ ...options, max: 1, onclose: () => closed() });
+	const [{ pid }] = await sql`select pg_backend_pid() as pid`;
+	let rows = 0,
+		code: string | undefined = "no error";
+	try {
+		for await (const batch of sql`select generate_series(1, 100) as x`.cursor(10)) {
+			rows += batch.length;
+			if (rows === 20) {
+				await terminate(pid);
+				await onclose;
+			}
+		}
+	} catch (e) {
+		code = (e as Failure).code;
+	}
+	expect([code, rows]).toEqual(["57P01", 20]);
+});
+
+test("An async iterator cursor rejects when its socket closes between batches", async () => {
+	await using proxy = await proxy_to_server();
+	let closed!: () => void;
+	const onclose = new Promise<void>((r) => (closed = r));
+	await using sql = postgres({
+		...options,
+		host: proxy.host,
+		port: proxy.port,
+		max: 1,
+		onclose: () => closed(),
+	});
+	let rows = 0,
+		code: string | undefined = "no error";
+	try {
+		for await (const batch of sql`select generate_series(1, 100) as x`.cursor(10)) {
+			rows += batch.length;
+			if (rows === 20) {
+				for (const c of proxy.connections) {
+					c.client.destroy();
+					c.server.destroy();
+				}
+				await onclose;
+			}
+		}
+	} catch (e) {
+		code = (e as Failure).code;
+	}
+	expect([code, rows]).toEqual(["CONNECTION_CLOSED", 20]);
+});
+
+test("An async iterator cursor removes its abort listener once it is done (#1342)", async () => {
+	const controller = new AbortController();
+	let removed = false;
+	const remove = controller.signal.removeEventListener.bind(controller.signal);
+	controller.signal.removeEventListener = (...args: Parameters<typeof remove>) => {
+		removed = true;
+		return remove(...args);
+	};
+	const rows = [];
+	for await (const batch of sql`select 1 as x`.signal(controller.signal).cursor(1)) {
+		rows.push(...batch);
+	}
+	expect([rows.length, removed]).toEqual([1, true]);
 });

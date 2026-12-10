@@ -299,10 +299,17 @@ export class Query extends Promise<any> {
 			return this;
 		}
 
-		let prev: ((value?: unknown) => void) | undefined;
+		let prev: ((value?: unknown) => void) | undefined,
+			// The error that failed the query while the loop's body ran, for the next next() to throw
+			failure: { error: unknown } | null = null;
 		return {
 			[Symbol.asyncIterator]: () => ({
 				next: () => {
+					if (failure) {
+						const { error } = failure;
+						failure = null;
+						return Promise.reject(error);
+					}
 					if (this.executed && !this.active) {
 						return { done: true };
 					}
@@ -310,22 +317,21 @@ export class Query extends Promise<any> {
 					if (prev) {
 						prev();
 					}
+					// Whether this next() waits for a batch; if not, its promise has resolved
+					let waiting = true;
 					const promise = new Promise((resolve, reject) => {
 						this.cursor_fn = (value) => {
+							waiting = false;
 							resolve({ value, done: false });
 							return new Promise((r) => (prev = r));
 						};
-						this.resolve = (x) => {
-							this.active = false;
-							this.settled = true;
-							traced(this, null, x);
-							resolve({ done: true });
-						};
-						this.reject = (x) => {
-							this.active = false;
-							this.settled = true;
-							traced(this, x);
-							reject(x);
+						this.fulfil = () => resolve({ done: true });
+						this.fail = (error) => {
+							if (waiting) {
+								reject(error);
+							} else {
+								failure = { error };
+							}
 						};
 					});
 					void this.execute();
