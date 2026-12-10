@@ -917,6 +917,49 @@ test("A savepoint label that is an object with a raw array, as from JSON, is nev
 	expect(alone).toBeInstanceOf(TypeError);
 });
 
+test("A savepoint that outlives the savepoint it is in rejects without rolling back the transaction", async () => {
+	const [x] = await sql.begin(async (tx) => {
+		let inner: Promise<unknown> = Promise.resolve();
+		await tx
+			.savepoint(async (outer) => {
+				inner = outer
+					.savepoint(async (sp) => {
+						await delay(50);
+						await sp`select 1`;
+					})
+					.catch((e) => e.code);
+				throw new Error("fail");
+			})
+			.catch(() => {});
+		expect(await inner).toBe("UNSAFE_TRANSACTION");
+		return tx`select 1 as x`;
+	});
+	expect(x).toEqual({ x: 1 });
+});
+
+test("A savepoint that has ended can't start a savepoint or roll back", async () => {
+	await sql.begin(async (tx) => {
+		let late!: TransactionSql;
+		await tx
+			.savepoint(async (sp) => {
+				late = sp;
+				throw new Error("fail");
+			})
+			.catch(() => {});
+		const errors = [
+			await late.savepoint((sp) => sp`select 1`).catch((e) => e),
+			await late.rollback().catch((e) => e),
+			await late`select 1`.catch((e) => e),
+		];
+		expect(errors.map((e) => e.message)).toEqual([
+			"UNSAFE_TRANSACTION: The transaction or savepoint that this savepoint would be in has ended",
+			"UNSAFE_TRANSACTION: The savepoint has ended",
+			"UNSAFE_TRANSACTION: The savepoint has ended",
+		]);
+		expect(errors[2].query).toBe("select 1");
+	});
+});
+
 test("Queries in a Promise.all inside a transaction are pipelined in the order they were made (#951)", async () => {
 	/**
 	 * A hook for proxy_to_server() that delays what each side sends by 50 ms, so that a round trip

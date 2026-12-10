@@ -8,7 +8,7 @@ import { Identifier, Builder } from "./build.ts";
 import { Query, CLOSE, is_template } from "./query.ts";
 import type { Handler, QueryOptions } from "./query.ts";
 import { Pool, backoff_seconds } from "./pool.ts";
-import { Errors, PostgresError, throw_on_casing_transforms } from "./errors.ts";
+import { Errors, PostgresError, query_error, throw_on_casing_transforms } from "./errors.ts";
 import Subscribe from "./subscribe.ts";
 import largeObject from "./large.ts";
 import { channels, active, start, finish, user_name } from "./diagnostics.ts";
@@ -315,9 +315,21 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 			if (above()) {
 				throw rolled_back();
 			}
+			if (outer()) {
+				throw Errors.generic(
+					"UNSAFE_TRANSACTION",
+					"The transaction or savepoint that this savepoint would be in has ended",
+				);
+			}
 
 			const stopped = () => !!did.rolled || above(),
 				over = () => ending || outer(),
+				// A savepoint ends with the scope that it is in, too
+				ended = () =>
+					Errors.generic(
+						"UNSAFE_TRANSACTION",
+						name ? "The savepoint has ended" : "The transaction has ended",
+					),
 				scoped = Sql(
 					Object.assign(
 						(q: Query) => {
@@ -326,7 +338,7 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 								return;
 							}
 							if (over()) {
-								q.reject(Errors.generic("UNSAFE_TRANSACTION", "The transaction has ended"));
+								q.reject(query_error(ended(), q, options.debug));
 								return;
 							}
 							q.catch((e) => {
@@ -342,11 +354,17 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 
 			scoped.savepoint = savepoint;
 			scoped.begin = nested;
-			scoped.rollback = () =>
-				did.rolled ||
-				(did.rolled = control(lease, name ? "rollback to " + identifier(name) : "rollback").then(
-					() => {},
-				));
+			scoped.rollback = () => {
+				if (!did.rolled && over()) {
+					return Promise.reject(ended());
+				}
+				return (
+					did.rolled ||
+					(did.rolled = control(lease, name ? "rollback to " + identifier(name) : "rollback").then(
+						() => {},
+					))
+				);
+			};
 			scoped.prepare = (x: string) => {
 				if (inside) {
 					throw Errors.generic(
@@ -380,7 +398,9 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 					if (did.rolled) {
 						await did.rolled.catch(() => {});
 					}
-				} else if (!lease.connection.closed) {
+				} else if (!lease.connection.closed && !outer()) {
+					// With outer() true, the scope that this savepoint is in has ended it already, and
+					// a ROLLBACK TO would fail, which aborts the transaction
 					try {
 						await control(lease, name ? "rollback to " + identifier(name) : "rollback");
 					} catch (failure) {
