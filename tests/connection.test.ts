@@ -1974,10 +1974,13 @@ test("A query canceled while the server describes its parameters is not run (#13
 	const [{ n }] = await sql`select count(*)::int as n from test`;
 	expect([alone, transaction, n]).toEqual(["57014", "57014", 0]);
 
-	// The statement keeps the description that came, and runs again without another Parse
+	// The statement keeps the description that came, and runs again without another Parse (an
+	// unnamed statement, with prepare: false, is parsed each time)
 	written.length = 0;
 	await sql`insert into test values (${3})`;
-	expect(written.some((x) => x.includes("insert into test values"))).toBe(false);
+	expect(written.some((x) => x.includes("insert into test values"))).toBe(
+		options.prepare === false,
+	);
 }, 20_000);
 
 test("A parameter the server reports after startup reaches onparameter and sql.parameters", async () => {
