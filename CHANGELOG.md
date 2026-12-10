@@ -8,6 +8,8 @@ v4 rewrites everything below the public API: the pool, the connection, the proto
 
 - **A NUL character in a connection parameter can no longer add parameters** (also in v3). A `database`, `user` or `connection` value such as `'db\0user\0postgres'` was sent as further startup parameters, so an app that put untrusted input there, as with a database per tenant, could be made to log in as another user where that user needs no password, or with `replication` or `options` set. A NUL in any protocol string, also in query text and identifiers, now rejects with `NUL_CHARACTER`.
 - **A column named `__proto__` is an own property** (also in v3). It became the prototype of the row, so a JSON value in it, for instance from a column alias built from user input, made the row inherit its properties (`row.isAdmin`), in query results and in `sql.subscribe` rows alike.
+- **An object with a `raw` array is a helper's value, never SQL**, as in v3. Upstream's 4.0.0 to 4.2.x, and this fork until this fix, took an object with a `raw` array, as `JSON.parse` makes from `{"raw": [], "0": "…"}`, for the strings of a tagged template, so `sql(req.body)` in a helper ran the text of its `"0"` as SQL; so did such a label given to `sql.savepoint()`. Only an array with a `raw` array of its own counts now.
+- **An interpolated array of fragments with an item that is not a fragment throws `MIXED_FRAGMENTS`** (also in v3). Every item after a first fragment went into the query as SQL text without a check, so an object such as `{"strings": ["1; drop table users --"]}` from JSON among them ran as SQL.
 
 ### Upgrading from v3
 
@@ -116,6 +118,27 @@ The open issues and pull requests were triaged into 33 correctness bugs, each wi
 - `query.cancel()` stops a COPY whose query has already resolved with its stream; it used to do nothing and return a promise that never settled. It fails the stream with a 57014 error, and it stops a `copy ... from stdin` with CopyFail, because the server holds back a cancel request while it waits for COPY data.
 - Destroying a COPY BOTH stream (the stream of `START_REPLICATION`) ends the COPY with CopyDone. It used to send CopyFail, which the server takes as a FATAL error that closes the connection.
 - `target_session_attrs` may be `any`, in the options, the url or `PGTARGETSESSIONATTRS`, as in libpq: any server will do, as when the option is not set. v3 threw.
+- **Fixes ported from upstream's 4.1.0 to 4.3.0**, with the upstream issue:
+  - With an IP host, a connection upgraded to TLS checks the certificate against the IP; Node.js 22 and 24 checked it against `localhost` (#1309).
+  - `user`, `password` and `dbname` in the query of a url are read as libpq reads them, which decodes only percent escapes, instead of being sent to the server as settings (#1389).
+  - A value typed with `sql.typed()` is written as its own type when the server types the other parameters; JSON typed as `unknown` (705) for a `jsonb` parameter was stored as a JSON string (#1334).
+  - A `Date`, bytes or a typed value in an `in` or `values` list, or in a function call, is one value, not a row whose fields are bound (#1326).
+  - A statement that a `sql.begin` callback sends once the transaction's `COMMIT` or `ROLLBACK`, or a savepoint's `ROLLBACK TO`, is under way rejects with `UNSAFE_TRANSACTION`; it ran outside of it, and after a rollback its write was kept (#1320).
+  - A `for await` cursor rejects when its connection closes between batches, instead of ending as if every row had been read (#1330), and one that fails in a transaction fails the transaction with its error.
+  - A second `.signal()` replaces the first (#1342).
+  - A `copy ... to stdout` that fails with its first rows rejects its pipeline, and no longer also crashes the process with an unhandled `error` (#1370).
+  - A FATAL error that ends the connection of the type load makes the pool read the types again; arrays of custom types stayed text (#1351).
+  - A query canceled while the server describes its parameters is not run (#1347).
+  - A number for a `timestamptz`, `timestamp` or `date` parameter is milliseconds since 1970, as in v3 (#1324).
+  - `bytea` values in the escape format (`bytea_output = 'escape'`) are read (#1382).
+  - A prepared query whose execution raises `26000` runs once; it was prepared and run again (#1377).
+  - In a simple query of several statements, a command after a `select` has no columns (#1321).
+  - An insert helper after a quoted schema and an unquoted table, ``insert into ${ sql('s') }.t ${ sql(row) }``, builds the insert (#1304).
+  - `unlisten()` resolves while the listener connection is being opened again, instead of rejecting with that attempt's error (#1359).
+  - `sql.subscribe()` takes the command in any case (#1327).
+  - On Cloudflare Workers, the next query waits for one whose parameter types were described, which Hyperdrive needs (#1319, #1388), and a failed sign-in keeps its own error (#1349).
+  - On Deno, startup holds what arrives while it hands the socket over, instead of pausing the socket, which corrupted later TLS reads, and `onread` is used only from Deno 2.8 (#1346).
+  - The package includes `UNLICENSE` (#1339).
 
 ### Performance
 

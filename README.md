@@ -4,7 +4,7 @@
 
 This is [ludios/postgres](https://github.com/ludios/postgres), a fork of [porsager/postgres](https://github.com/porsager/postgres). It branched from upstream's `master` of 1 November 2026, three days after upstream released 4.0.0.
 
-The two lists below compare this fork with upstream 4.1.1. They have the differences that we know of and that matter; they are not complete.
+The two lists below compare this fork with upstream 4.1.1. They have the differences that we know of and that matter; they are not complete. The fork has since taken most of the fixes of upstream's 4.2.0 and 4.3.0 as well, which the [changelog](./CHANGELOG.md) lists.
 
 What this fork improves:
 
@@ -12,6 +12,7 @@ What this fork improves:
 - **[Logging](#logging)** through [LogTape](https://logtape.org), with a level for each line: connection attempts that failed, connections that were lost, requests that wait for a connection, slow queries, handlers of yours that threw, and the server's notices. Nothing is printed until the application configures LogTape. Upstream prints notices and replication errors to the console, and leaves the rest to the application, which can build it from the `debug` callback and from the [tracing](#tracing) channels that this fork has too.
 - **Many options are checked.** `postgres()` throws, with an error that names the option, on a malformed value of an option that is a number, of an option that is on or off, or of `ssl`, `sslnegotiation` or `target_session_attrs`. Upstream keeps `?connect_timeout=30s` as `NaN`, which turns the timeout off, and takes `?prepare=0` and `PGPREPARE=false` as on. `sslnegotiation: 'direct'` throws too unless `ssl` is a value that always encrypts; given `sslnegotiation: 'direct'` and no `ssl`, upstream connects without TLS. An option whose name is misspelt is ignored, as in upstream.
 - **Fixes**, each kind checked against upstream 4.1.1:
+  - **SQL injection.** In an interpolated array that starts with a fragment, an item that is not a fragment throws `MIXED_FRAGMENTS`; upstream, still in 4.3.0, puts its `strings` into the query as SQL, so an object such as `{"strings": ["1; drop table users --"]}` from JSON runs.
   - **Canceling.** A cancel request that reaches the server after its query has finished cannot cancel a query that is sent later. Promises of `query.cancel()` that upstream leaves pending for good, as when the connection closes before the cancel request is sent, settle.
   - **COPY.** `query.cancel()` stops a COPY that is streaming; upstream's `cancel()` does not stop the COPY, and the promise that it returns never settles. While the pool has another connection, it sends no query to the connection of a COPY started with `.readable()` or `.writable()`; in upstream, queries wait behind a COPY that is read slowly.
   - **`sql.listen`.** Reconnecting sends each LISTEN once and stops when the last listener has gone. On a pool with custom types given by name, `listen()` works; upstream's rejects with `TYPE_NOT_FOUND`. After `sql.end()`, `listen()` rejects. A `listen()` whose `onlisten` throws leaves no listener behind.
@@ -26,7 +27,7 @@ What this fork improves:
 
 What upstream 4.1.1 has and this fork lacks:
 
-- **Fixes that upstream made after this fork branched.** With `ssl: 'verify-full'` or `ssl: true` and an IP address as the host, a connection upgraded to TLS checks the certificate against `localhost` here (upstream's #1309). An insert helper after a quoted schema and an unquoted table, ``insert into ${ sql('s') }.t ${ sql(row) }``, builds no insert (#1304). In a simple query of several statements, a command after a `select` gets the columns of that `select` (#1321). The others are a statement that `sql.begin` sends after its own `COMMIT` or `ROLLBACK` (#1320), and, with `infer: true`, the reading of a `timestamp` that falls in a daylight saving gap.
+- **A fix that upstream made after this fork branched:** with `infer: true`, a `timestamp` that falls in a daylight saving gap is read an hour off.
 - **Features:** `query_timeout`, `cancel_timeout`, `sql.batch`, `sql.identifier`, ``sql`...`.parsers()``, `json` on a transform, and reading array types and domains only when a query needs them (this fork reads them when the pool starts, as upstream does with `eager_types: true`).
 - **Settings that upstream accepts:** `ssl: 'verify-ca'`, `PGSSL` without `PGSSLMODE`, and the `sslrootcert`, `sslcert` and `sslkey` files that a url names.
 - **Looser TypeScript types** for custom types that leave out a property, and for `sql()` helpers with arguments of a generic type.
