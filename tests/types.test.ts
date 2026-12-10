@@ -345,7 +345,7 @@ test("bytea in the escape format is read too (#1382)", async () => {
 			array[decode('41425c00017fff', 'hex'), decode('', 'hex')] as parts`;
 		// The simple protocol, and a new statement, whose first run reads its columns as text
 		const [simple] = await tx.unsafe(text);
-		const [extended] = await tx.unsafe(text, [], { prepare: true });
+		const [extended] = await tx.unsafe(text, [], { simple: false, prepare: true });
 		return [simple.scalar, ...simple.parts, extended.scalar, ...extended.parts].map((x: Buffer) =>
 			x.toString("hex"),
 		);
