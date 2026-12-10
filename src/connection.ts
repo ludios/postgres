@@ -1828,11 +1828,16 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		fail(item, error);
 		if (item.kind === "query" || item.kind === "simple") {
 			const stream = item.stream;
-			if (stream) {
-				// A turn later: a stream that came in the same read as this error has not reached the
-				// caller yet, so an error event now would have no listener and crash the process
+			if (stream && item.copy === "out") {
+				// A turn later: a readable that came in the same read as this error has not reached
+				// the caller yet, so an error event now would not have a listener and would crash the
+				// process
 				item.stream = null;
 				timers.setImmediate(() => stream.destroy(error));
+			} else if (stream) {
+				// At once, so that a writable doesn't take another write, which would go out after the
+				// COPY has ended
+				stream.destroy(error);
 			}
 			if (item.final) {
 				item.final(error);
