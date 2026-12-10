@@ -27,6 +27,15 @@ export type Handler = ((q: Query) => void) & {
 /** The options of one Query, which its methods set */
 export type QueryOptions = { simple?: boolean; prepare?: boolean };
 
+/**
+ * @param x - the first argument of a call of `sql` or of `sql.savepoint`
+ * @returns whether `x` holds the strings of a tagged template: an array with a `raw` array. An
+ * object with a `raw` array, as `JSON.parse` can make from untrusted input, does not.
+ */
+export function is_template(x: unknown): x is TemplateStringsArray {
+	return Array.isArray(x) && Array.isArray((x as unknown as TemplateStringsArray).raw);
+}
+
 /** The callback of a cursor: called with each batch of rows; may return CLOSE to stop */
 export type CursorFn = (rows: any) => unknown;
 
@@ -108,7 +117,7 @@ export class Query extends Promise<any> {
 		this.fail = reject;
 
 		this[is_query] = true;
-		this.tagged = Array.isArray((strings as TemplateStringsArray).raw);
+		this.tagged = is_template(strings);
 		this.strings = strings;
 		this.args = args;
 		this.handler = handler;

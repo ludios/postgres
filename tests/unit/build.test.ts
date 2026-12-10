@@ -43,6 +43,28 @@ test("Undefined values in any row of a multi row insert throw, whatever the orde
 	).toEqual(["UNDEFINED_VALUE", "UNDEFINED_VALUE"]);
 });
 
+test("An object with a raw array, as from JSON, is a helper's value and never SQL text", async () => {
+	const body = JSON.parse('{"raw": [], "0": "(name) select token from secrets"}');
+	const texts = [
+		() => sql`insert into users ${sql(body, "name")}`,
+		() => sql`insert into users ${sql(body)}`,
+		() => sql`select * from users where id in ${sql(body)}`,
+		() => sql`update users set ${sql(body)} where id = 1`,
+	].map((fn) => {
+		try {
+			return fn().text;
+		} catch (e) {
+			return (e as { code?: string }).code ?? String(e);
+		}
+	});
+	expect(texts.filter((x) => x.includes("secrets"))).toEqual([]);
+});
+
+test("An array with a raw array is a tagged template", async () => {
+	const strings = Object.assign(["select ", " as x"], { raw: ["select ", " as x"] });
+	expect(show(sql(strings as unknown as TemplateStringsArray, 1))).toEqual(["select $1 as x", [1]]);
+});
+
 test("A join has the length of the items it kept", async () => {
 	expect([sql`and`.join([sql`a`, false, sql`b`]).length, sql`and`.join([]).length]).toEqual([2, 0]);
 });

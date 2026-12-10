@@ -5,7 +5,7 @@ import { Types, Parameter } from "./types.ts";
 import type { PostgresType } from "./types.ts";
 
 import { Identifier, Builder } from "./build.ts";
-import { Query, CLOSE } from "./query.ts";
+import { Query, CLOSE, is_template } from "./query.ts";
 import type { Handler, QueryOptions } from "./query.ts";
 import { Pool, backoff_seconds } from "./pool.ts";
 import { Errors, PostgresError, throw_on_casing_transforms } from "./errors.ts";
@@ -171,8 +171,8 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 		function sql(identifier: string): Identifier;
 		function sql(first: any, ...rest: any[]): Builder;
 		function sql(strings: unknown, ...args: unknown[]) {
-			return strings && Array.isArray((strings as TemplateStringsArray).raw)
-				? new Query(strings as TemplateStringsArray, args, handle)
+			return is_template(strings)
+				? new Query(strings, args, handle)
 				: typeof strings === "string" && !args.length
 					? new Identifier(
 							options.transform.column.to ? options.transform.column.to(strings) : strings,
@@ -420,7 +420,7 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 			return result;
 
 			function savepoint(label: unknown, callback?: Body) {
-				if (label && Array.isArray((label as TemplateStringsArray).raw)) {
+				if (is_template(label)) {
 					return savepoint((sp: any) => sp.apply(sp, arguments));
 				}
 
