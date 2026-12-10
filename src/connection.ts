@@ -917,9 +917,10 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 * @param cache - the statement's entry, whose `serializers` are kept, or an object that is dropped
 	 */
 	function serialize(oids: number[], built: Built, cache: { serializers?: Serializer[] | null }) {
-		const serializers =
-				cache.serializers ||
-				(cache.serializers = oids.map((x, i) => events.serializer(built.oids[i] || x))),
+		if (!cache.serializers) {
+			cache.serializers = oids.map((x, i) => events.serializer(built.oids[i] || x));
+		}
+		const serializers = cache.serializers,
 			values = built.values,
 			serialized = new Array<Value>(values.length);
 
