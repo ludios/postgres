@@ -1915,17 +1915,23 @@ test("An AbortSignal removes a waiting query and cancels a running one", async (
 });
 
 test("A second AbortSignal replaces the first (#1342)", async () => {
-	const first = new AbortController(),
-		second = new AbortController();
-	const q = sql`select pg_sleep(0.2), 1 as x`.signal(first.signal).signal(second.signal);
-	await delay(50);
-	first.abort();
-	expect(
-		await q.then(
+	const first = [new AbortController(), new AbortController()],
+		second = [new AbortController(), new AbortController()];
+	const outcome = (q: Promise<unknown[]>) =>
+		q.then(
 			(rows) => rows.length,
 			(e) => e.code,
-		),
-	).toBe(1);
+		);
+	const kept = outcome(
+		sql`select pg_sleep(0.2), 1 as x`.signal(first[0].signal).signal(second[0].signal).execute(),
+	);
+	const canceled = outcome(
+		sql`select pg_sleep(0.2), 1 as x`.signal(first[1].signal).signal(second[1].signal).execute(),
+	);
+	await delay(50);
+	first[0].abort();
+	second[1].abort();
+	expect([await kept, await canceled]).toEqual([1, "57014"]);
 });
 
 test("A query canceled while the server describes its parameters is not run (#1347)", async () => {

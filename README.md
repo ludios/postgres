@@ -681,6 +681,8 @@ const result = await query
 await sql`select * from report()`.signal(AbortSignal.timeout(5000))
 ```
 
+Only the last signal that `.signal()` was given counts; to cancel the query when either of two signals aborts, pass `AbortSignal.any([a, b])`.
+
 A query waits for a connection when every connection is reserved, in a transaction or has `max_pipeline` queries in flight (or 1 query, with `max_pipeline: 0`). `queue_timeout` (in seconds) rejects it with `QUEUE_TIMEOUT` if it waits longer, without ever sending it, and the same goes for `sql.begin` and `sql.reserve`. Once a query is sent, PostgreSQL's own `statement_timeout` is the limit.
 
 ### Execute

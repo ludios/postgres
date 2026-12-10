@@ -631,7 +631,11 @@ declare namespace postgres {
 		execute(): this;
 		/** Cancels it, sent or not. The promise resolves once the server has handled the cancel request; at once if no request is needed, as for a query not sent yet; or, for a query sent behind another, when the connection closes before then, which fails the query anyway. It rejects if the cancel request cannot be sent, but leaving that rejection unhandled does not crash the process. */
 		cancel(): Promise<void>;
-		/** Cancels it when the signal aborts, ignoring a cancel request that cannot be sent: `.signal(AbortSignal.timeout(5000))` */
+		/**
+		 * Cancels it when the signal aborts, ignoring a cancel request that cannot be sent:
+		 * `.signal(AbortSignal.timeout(5000))`. A second call replaces the first signal; to cancel
+		 * on either of two, pass `AbortSignal.any([a, b])`.
+		 */
 		signal(signal: AbortSignal | null | undefined): this;
 
 		/** @deprecated renamed to `.forEach` */
