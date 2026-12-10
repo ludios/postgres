@@ -671,3 +671,30 @@ test("An async iterator cursor removes its abort listener once it is done (#1342
 	}
 	expect([rows.length, removed]).toEqual([1, true]);
 });
+
+test("An async iterator cursor that fails in a transaction fails the transaction with its error", async () => {
+	const code = await sql
+		.begin(async (tx) => {
+			try {
+				for await (const _ of tx`select 1 / (x - 2) from generate_series(1, 3) x`.cursor(1)) {
+					// Reads each row
+				}
+			} catch {
+				// The transaction fails all the same, as with any failed query
+			}
+		})
+		.catch((e) => e.code);
+	expect(code).toBe("22012");
+});
+
+test("An async iterator cursor canceled before it runs leaves its reserved connection usable", async () => {
+	await using reserved = await sql.reserve();
+	const busy = reserved`select pg_sleep(0.1)`.execute();
+	const q = reserved`select 1 as x`;
+	const iterator = q.cursor(1)[Symbol.asyncIterator]();
+	const next = iterator.next().catch((e: Failure) => e.code);
+	await q.cancel();
+	await busy;
+	const after = await Promise.race([reserved`select 2 as x`, delay(2000).then(() => "hung")]);
+	expect([await next, after]).toEqual(["57014", [{ x: 2 }]]);
+});

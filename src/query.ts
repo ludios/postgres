@@ -43,7 +43,10 @@ export type CursorFn = (rows: any) => unknown;
 export const CLOSE = {};
 
 export class Query extends Promise<any> {
-	/** Settles this Query's promise; `resolve` and `reject` wrap these. */
+	/**
+	 * Settles this Query's promise (and, for the async iterator of a cursor, its current next());
+	 * `resolve` and `reject` wrap these.
+	 */
 	declare fulfil: (x: any) => void;
 	declare fail: (error: any) => void;
 	/** Whether `strings` came from a tagged template (and has `.raw`). */
@@ -302,6 +305,12 @@ export class Query extends Promise<any> {
 		let prev: ((value?: unknown) => void) | undefined,
 			// The error that failed the query while the loop's body ran, for the next next() to throw
 			failure: { error: unknown } | null = null;
+		// The query's own promise settles too, for what waits on it: a transaction counts a query that
+		// failed, and a reserved connection sends its next query once this one has ended. Its
+		// rejection is for the iterator to throw, so it is handled here, through Promise's then(),
+		// which unlike this Query's doesn't start the query.
+		const { fulfil, fail } = this;
+		void Promise.prototype.then.call(this, undefined, () => {});
 		return {
 			[Symbol.asyncIterator]: () => ({
 				next: () => {
@@ -325,8 +334,12 @@ export class Query extends Promise<any> {
 							resolve({ value, done: false });
 							return new Promise((r) => (prev = r));
 						};
-						this.fulfil = () => resolve({ done: true });
+						this.fulfil = (x) => {
+							fulfil(x);
+							resolve({ done: true });
+						};
 						this.fail = (error) => {
+							fail(error);
 							if (waiting) {
 								reject(error);
 							} else {
