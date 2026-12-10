@@ -348,7 +348,13 @@ function context(sql: string): Kind | null {
 			if (sql[i] === ".") {
 				i--;
 			} else if (depth === 0 && c === '"') {
-				words.push(sql.slice(i + 1, end + 1));
+				const quoted = sql.slice(i + 1, end + 1);
+				// A quoted schema and the name after its dot, as in "s".t, are one word
+				if (sql[end + 1] === "." && words.length > 0) {
+					words[words.length - 1] = quoted + words[words.length - 1];
+				} else {
+					words.push(quoted);
+				}
 			}
 		} else if (/[a-z_0-9$]/i.test(c)) {
 			const end = i + 1;

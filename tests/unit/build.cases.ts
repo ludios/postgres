@@ -362,6 +362,30 @@ const cases: Case[] = [
 		[1],
 	],
 	[
+		"Insert after a quoted schema and an unquoted table (#1304)",
+		(sql) => sql`insert into ${sql("s")}.t ${sql({ a: 1 })}`,
+		'insert into "s".t ("a")values($1)',
+		[1],
+	],
+	[
+		"Insert after a quoted schema written out and an unquoted table",
+		(sql) => sql`insert into "s".t ${sql({ a: 1 })}`,
+		'insert into "s".t ("a")values($1)',
+		[1],
+	],
+	[
+		"Insert after a quoted schema, an unquoted table and an alias",
+		(sql) => sql`insert into ${sql("s")}.t as x ${sql({ a: 1 })}`,
+		'insert into "s".t as x ("a")values($1)',
+		[1],
+	],
+	[
+		"Insert after two quoted parts and an unquoted one",
+		(sql) => sql`insert into "s"."t".u ${sql({ a: 1 })}`,
+		'insert into "s"."t".u ("a")values($1)',
+		[1],
+	],
+	[
 		"Insert into a table named constructor",
 		(sql) => sql`insert into constructor ${sql({ a: 1 })}`,
 		'insert into constructor ("a")values($1)',
