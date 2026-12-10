@@ -289,9 +289,16 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 
 		/**
 		 * Runs `body` in the transaction, or in a savepoint named `name`; `inside` says whether a
-		 * nested begin() is the caller, and `above` whether an outer savepoint was rolled back
+		 * nested begin() is the caller, `above` whether an outer savepoint was rolled back, and `outer`
+		 * whether the transaction or an outer savepoint is ending
 		 */
-		async function scope(body: Body, name?: string | null, inside?: boolean, above = () => false) {
+		async function scope(
+			body: Body,
+			name?: string | null,
+			inside?: boolean,
+			above = () => false,
+			outer = () => false,
+		) {
 			// What the callback does through `scoped`, which its callbacks record: the rollback that
 			// sql.rollback() sent; the error of a query of the callback's that failed; the error that the
 			// queries after the rollback are rejected with
@@ -300,18 +307,26 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 				uncaught: null,
 				after: null,
 			};
-			let result: unknown;
+			let result: unknown,
+				// Whether this scope's COMMIT, PREPARE TRANSACTION, ROLLBACK or ROLLBACK TO is to be
+				// sent, after which a query of the callback's would run outside the scope
+				ending = false;
 
 			if (above()) {
 				throw rolled_back();
 			}
 
 			const stopped = () => !!did.rolled || above(),
+				over = () => ending || outer(),
 				scoped = Sql(
 					Object.assign(
 						(q: Query) => {
 							if (stopped()) {
 								q.reject(did.after || (did.after = rolled_back()));
+								return;
+							}
+							if (over()) {
+								q.reject(Errors.generic("UNSAFE_TRANSACTION", "The transaction has ended"));
 								return;
 							}
 							q.catch((e) => {
@@ -357,6 +372,7 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 					throw lease.error || lease.connection.closed;
 				}
 			} catch (error) {
+				ending = true;
 				if (context && !name) {
 					context.outcome = "rollback";
 				}
@@ -401,6 +417,7 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 			}
 
 			if (!name) {
+				ending = true;
 				const done = await control(
 					lease,
 					prepare ? "prepare transaction '" + prepare.replace(/'/g, "''") + "'" : "commit",
@@ -427,7 +444,7 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 				// With one argument, that is the callback, and there is no label; a falsy label is none too
 				const inner = callback === undefined ? (label as Body) : callback,
 					suffix = callback !== undefined && label ? "_" + (label as string) : "";
-				return scope(inner, "s" + savepoints++ + suffix, false, stopped);
+				return scope(inner, "s" + savepoints++ + suffix, false, stopped, over);
 			}
 
 			async function nested(first: string | Body, second?: Body) {
@@ -440,7 +457,7 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 					);
 				}
 
-				return scope(callback, "s" + savepoints++, true, stopped);
+				return scope(callback, "s" + savepoints++, true, stopped, over);
 			}
 		}
 	}

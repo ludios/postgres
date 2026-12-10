@@ -20,6 +20,54 @@ test("Throws on illegal transactions", async () => {
 	expect(error.code).toBe("UNSAFE_TRANSACTION");
 });
 
+test("A statement sent after the transaction commits or rolls back is rejected (#1320)", async () => {
+	await using sql = postgres({ ...options, max: 1 });
+	await sql`create table test (x text)`;
+	const late: string[] = [];
+	for (const mode of ["commit", "rollback"]) {
+		await sql
+			.begin(async (tx) => {
+				void tx`select 1`
+					.then(() => tx`insert into test values (${mode})`)
+					.then(
+						() => late.push(mode),
+						(e) => late.push(e.code),
+					);
+				if (mode === "rollback") {
+					throw new Error("fail");
+				}
+			})
+			.catch(() => {});
+		await delay(100);
+	}
+	const rows = await sql`select x from test`;
+	await sql`drop table test`;
+	expect([late, rows.length]).toEqual([["UNSAFE_TRANSACTION", "UNSAFE_TRANSACTION"], 0]);
+});
+
+test("A statement sent after a savepoint rolls back is rejected, not run in the transaction", async () => {
+	await using sql = postgres({ ...options, max: 1 });
+	await sql`create table test (x text)`;
+	const late: string[] = [];
+	await sql.begin(async (tx) => {
+		await tx
+			.savepoint(async (sp) => {
+				void sp`select 1`
+					.then(() => sp`insert into test values ('late')`)
+					.then(
+						() => late.push("ran"),
+						(e) => late.push(e.code),
+					);
+				throw new Error("fail");
+			})
+			.catch(() => {});
+		await delay(100);
+	});
+	const rows = await sql`select x from test`;
+	await sql`drop table test`;
+	expect([late, rows.length]).toEqual([["UNSAFE_TRANSACTION"], 0]);
+});
+
 test("Transaction throws", async () => {
 	await sql`create table test (a int)`;
 	expect(
