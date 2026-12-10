@@ -1943,10 +1943,19 @@ test("A second AbortSignal replaces the first (#1342)", async () => {
 });
 
 test("A query canceled while the server describes its parameters is not run (#1347)", async () => {
+	const written: Buffer[] = [];
 	// Delays what the server sends, so that the signal aborts while the Describe waits for its answer
 	await using proxy = await proxy_to_server({
+		from_client: (x) => {
+			written.push(x);
+			return false;
+		},
 		from_server: (x, c) => {
-			setTimeout(() => c.client.writable && c.client.write(x), 200);
+			setTimeout(() => {
+				if (c.client.writable) {
+					c.client.write(x);
+				}
+			}, 200);
 			return true;
 		},
 	});
@@ -1964,6 +1973,11 @@ test("A query canceled while the server describes its parameters is not run (#13
 	);
 	const [{ n }] = await sql`select count(*)::int as n from test`;
 	expect([alone, transaction, n]).toEqual(["57014", "57014", 0]);
+
+	// The statement keeps the description that came, and runs again without another Parse
+	written.length = 0;
+	await sql`insert into test values (${3})`;
+	expect(written.some((x) => x.includes("insert into test values"))).toBe(false);
 }, 20_000);
 
 test("A parameter the server reports after startup reaches onparameter and sql.parameters", async () => {

@@ -953,8 +953,12 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		x.describing = false;
 		x.described = true;
 		// The server drops a cancel request that comes while it waits for the rest of the query, so
-		// the query is not written at all
+		// the query's Bind and Execute are left out, and it fails as canceled. Its statement keeps
+		// the description, as it would have.
 		if (x.stopped) {
+			if (x.entry && !x.verify) {
+				learned(x.entry, x.statement, x.params || [], x.columns || []);
+			}
 			x.own = Errors.canceled();
 			sync(x, !!connection.lease);
 			return;
