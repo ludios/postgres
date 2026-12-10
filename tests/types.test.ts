@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import type { Sql, Row } from "../types/index.js";
+import type { Sql, ISql, Row } from "../types/index.js";
 import { postgres, sql, options, delay, thrown, defer, proxy_to_server } from "./setup.ts";
 
 test("null", async () => {
@@ -299,6 +299,22 @@ test("Infinity timestamp round-trips", async () => {
 
 test("-Infinity timestamp round-trips", async () => {
 	expect((await sql`select ${sql.typed(-Infinity, 1184)} as x`)[0].x).toBe(-Infinity);
+});
+
+test("A typed value keeps its own serializer when the server types the other parameters (#1334)", async () => {
+	// The server types a parameter of `unknown` (705) as `jsonb` here; `"x"` must not be stringified
+	const json = (sql: ISql, x: string | null) =>
+		sql`select (${sql.typed('"x"', 705)}::jsonb)::text as a, ${x}::text as b`.then(
+			([row]) => row.a,
+		);
+	const xs = [];
+	for (const prepare of [true, false]) {
+		for (const x of [null, "b"]) {
+			await using sql = postgres({ ...options, prepare });
+			xs.push(await json(sql, x), await json(sql, x), await sql.begin((sql) => json(sql, x)));
+		}
+	}
+	expect(xs).toEqual(Array(12).fill('"x"'));
 });
 
 test("Date before year 100", async () => {

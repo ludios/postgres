@@ -911,10 +911,15 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	}
 
 	/**
+	 * @param oids  - the types of the parameters, as the server gave them or else as `built` has them
+	 * @param built - the query, whose values are serialized; a value that it types (with
+	 *                `sql.typed()`) keeps the serializer of its own type, whatever the server says
 	 * @param cache - the statement's entry, whose `serializers` are kept, or an object that is dropped
 	 */
 	function serialize(oids: number[], built: Built, cache: { serializers?: Serializer[] | null }) {
-		const serializers = cache.serializers || (cache.serializers = oids.map(events.serializer)),
+		const serializers =
+				cache.serializers ||
+				(cache.serializers = oids.map((x, i) => events.serializer(built.oids[i] || x))),
 			values = built.values,
 			serialized = new Array<Value>(values.length);
 
