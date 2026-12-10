@@ -685,6 +685,32 @@ test("Query runs on a new connection if the backend dies while fetching array ty
 	expect([x, unhandled, killed]).toEqual([1, 0, true]);
 });
 
+test("A type load whose backend is terminated is read again, so arrays of custom types parse (#1351)", async () => {
+	await sql`create type test_mood as enum ('ok', 'sad')`;
+	await using _drop = defer(() => sql`drop type test_mood`);
+	let killed = 0;
+	await using proxy = await proxy_to_server({
+		from_client: (x, c) => {
+			if (!killed && x.includes("pg_type")) {
+				killed++;
+				c.server.destroy();
+				c.client.end(error_response("FATAL", "57P01"));
+				return true;
+			}
+			return false;
+		},
+	});
+	await using pool = postgres({
+		...options,
+		host: proxy.host,
+		port: proxy.port,
+		max: 1,
+		backoff: () => 0.1,
+	});
+	const [{ m }] = await pool`select '{ok,sad}'::test_mood[] as m`;
+	expect([m, killed]).toEqual([["ok", "sad"], 1]);
+});
+
 test("Clean closes during startup reject queries and reserves instead of reconnecting forever", async () => {
 	let attempts = 0;
 
@@ -794,7 +820,13 @@ test("A query refused with a FATAL error rejects with the peer error instead of 
 
 	await new Promise<void>((r) => server.listen(0, "localhost", r));
 	await using _close = defer(() => server.close());
-	const sql = postgres({ ...options, host: "localhost", port: port_of(server) });
+	// Without the type load, which a FATAL error would make the pool retry as a failed attempt
+	const sql = postgres({
+		...options,
+		host: "localhost",
+		port: port_of(server),
+		fetch_types: false,
+	});
 	const code = await sql`select 1`.catch((e) => e.code);
 	// Ended before the check, not by `await using` after it, so that the check also counts the
 	// unhandled rejections that Node reports while the pool ends
@@ -820,7 +852,12 @@ test("A FATAL error with the severity only in the S field rejects the query and 
 		}),
 	);
 	await using _close = defer(() => server.close());
-	await using pool = postgres({ ...options, host: "127.0.0.1", port: port_of(server) });
+	await using pool = postgres({
+		...options,
+		host: "127.0.0.1",
+		port: port_of(server),
+		fetch_types: false,
+	});
 	const query = await pool`select 1`.catch((e) => e.code),
 		begin = await pool.begin((tx) => tx`select 1`).catch((e) => e.code);
 

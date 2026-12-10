@@ -832,7 +832,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 					types_loaded = true;
 				},
 				(error: Failure) => {
-					if (error instanceof PostgresError) {
+					if (answered(error)) {
 						// The server answered a lookup with an error: the pool goes on as if loaded
 						types_loaded = true;
 						log.pool.error(
@@ -1702,6 +1702,14 @@ function usable(c: Pooled) {
 	return (
 		!c.closed && !c.closing && !c.lease && !c.releasing && !c.retiring && !c.exclusive && !c.loading
 	);
+}
+
+/**
+ * @returns whether `error`, which failed a query, is the server's answer to it, and not the end of
+ * its connection: a connection exception (class 08) or a shutdown (class 57P) is the latter
+ */
+function answered(error: unknown) {
+	return error instanceof PostgresError && !/^(08|57P)/.test(error.code);
 }
 
 function ended(lease: Lease) {
