@@ -1891,6 +1891,30 @@ test("A second AbortSignal replaces the first (#1342)", async () => {
 	).toBe(1);
 });
 
+test("A query canceled while the server describes its parameters is not run (#1347)", async () => {
+	// Delays what the server sends, so that the signal aborts while the Describe waits for its answer
+	await using proxy = await proxy_to_server({
+		from_server: (x, c) => {
+			setTimeout(() => c.client.writable && c.client.write(x), 200);
+			return true;
+		},
+	});
+	await using sql = postgres({ ...options, host: proxy.host, port: proxy.port, max: 1 });
+	await sql`create table test (x int8)`;
+	await using _drop = defer(() => sql`drop table test`);
+	const outcome = (q: Promise<unknown>) =>
+		q.then(
+			() => "ran",
+			(e) => e.code,
+		);
+	const alone = await outcome(sql`insert into test values (${1})`.signal(AbortSignal.timeout(50)));
+	const transaction = await outcome(
+		sql.begin((tx) => tx`insert into test select ${2}`.signal(AbortSignal.timeout(50))),
+	);
+	const [{ n }] = await sql`select count(*)::int as n from test`;
+	expect([alone, transaction, n]).toEqual(["57014", "57014", 0]);
+}, 20_000);
+
 test("A parameter the server reports after startup reaches onparameter and sql.parameters", async () => {
 	const seen: string[] = [];
 	await using sql = postgres({

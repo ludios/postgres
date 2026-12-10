@@ -949,6 +949,13 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 
 	function described(x: QueryExchange) {
 		x.describing = false;
+		// The server drops a cancel request that comes while it waits for the rest of the query, so
+		// the query is not written at all
+		if (x.stopped) {
+			x.own = Errors.canceled();
+			sync(x, !!connection.lease);
+			return;
+		}
 		const { built } = x.query.wire,
 			name = x.statement.name,
 			params = x.params || [],
