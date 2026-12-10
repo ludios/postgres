@@ -694,7 +694,8 @@ function parse_event(x: string) {
 		x.match(/^(\*|insert|update|delete|truncate)?:?([^.]+?\.?[^=]+)?=?(.+)?/i) ?? [];
 
 	return (
-		(command || "*") +
+		// Events come with the command in lower case
+		(command ? command.toLowerCase() : "*") +
 		(path ? ":" + (path.indexOf(".") === -1 ? "public." + path : path) : "") +
 		(key ? "=" + key : "")
 	);

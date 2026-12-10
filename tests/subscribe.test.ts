@@ -52,6 +52,23 @@ test("subscribe", async () => {
 	]);
 });
 
+test("subscribe with a command in upper case (#1327)", async () => {
+	await using sql = postgres({ database: options.db, publications: "alltables" });
+	await sql.unsafe(
+		"drop publication if exists alltables; create publication alltables for all tables",
+	);
+	await using _drop_publication = defer(() => sql`drop publication alltables`);
+	await sql`create table test (id serial primary key, name text)`;
+	await using _drop = defer(() => sql`drop table test`);
+
+	const seen: string[] = [];
+	const { unsubscribe } = await sql.subscribe("INSERT:test", (row) => seen.push(row!.name));
+	await sql`insert into test (name) values ('a')`;
+	await until(() => seen.length === 1);
+	unsubscribe();
+	expect(seen).toEqual(["a"]);
+});
+
 test("subscribe with transform", async () => {
 	await using sql = postgres({
 		transform: {
