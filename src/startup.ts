@@ -368,12 +368,17 @@ function attempt(options: Options, host: string | null, port: number, signal: Si
 						return;
 					}
 
+					// Holds what arrives until the connection takes the socket over, instead of pausing
+					// the socket: node:tls in Deno (2.1 at least) corrupts what it reads after a pause and a
+					// resume (#1346). A chunk is copied, since `onread` may reuse its buffer.
+					const later: Buffer[] = [];
 					frames.pause();
-					socket.ondata = () => {};
-					socket.pause();
+					socket.ondata = (chunk) => later.push(Buffer.from(chunk));
 					succeed({
 						socket,
-						rest,
+						get rest() {
+							return later.length ? Buffer.concat([rest, ...later]) : rest;
+						},
 						backend,
 						parameters,
 						status,

@@ -253,6 +253,23 @@ test("Startup rejects a server that sends ReadyForQuery without any authenticati
 	expect(code).toBe("AUTHENTICATION_INCOMPLETE");
 });
 
+test("Startup keeps reading the socket and holds what arrives before the connection takes it (#1346)", async () => {
+	const late = message("A", Buffer.concat([int32(1), Buffer.from("channel\0payload\0")]));
+	const x = await fake((socket, type) => {
+		if (type === "startup") {
+			socket.write(Buffer.concat([message("R", int32(0)), ready]));
+			setTimeout(() => socket.write(late), 20);
+		}
+	});
+	await using _close = defer(() => x.close());
+	const handed = await open({ ...base, port: [port_of(x)] } as Options);
+	await new Promise((r) => setTimeout(r, 100));
+	const paused = (handed.socket.raw as net.Socket).isPaused(),
+		rest = handed.rest;
+	handed.socket.end();
+	expect([paused, rest.toString("hex")]).toEqual([false, late.toString("hex")]);
+});
+
 test("Startup with a throwing onnotice still connects", async () => {
 	const notice = message("N", Buffer.from("SNOTICE\0Mhello\0\0"));
 	const x = await fake(
