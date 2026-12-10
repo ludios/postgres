@@ -1,0 +1,29 @@
+Which porsager/postgres (`origin/master`) fixes since the fork point 2279b5d51f4e are in this fork. Reviewed through upstream b093f908ad19 (v4.3.0) on 2026-12-10; the next check starts with `git fetch origin && git log b093f908ad19..origin/master`.
+
+The fork can't cherry-pick (TypeScript, oxfmt, vitest), so each port is a rewrite whose commit message says "Ported from upstream's SHA (#issue)": `git log --grep "Ported from upstream"`. CHANGELOG.md's v4.0.0 "Fixed" section lists the ports of 2026-12-10.
+
+## Declined by the user (don't ask again unless upstream changes them)
+
+query_timeout and cancel_timeout (cd9c7d0), sql.batch (5d58913), fewer round trips with lazy types and eager_types (3be56d6, 5361bd5, 32e5cd1). Fixes that only touch these are N/A, as are those for features the fork removed or lacks: casing transforms, Temporal, `.parsers()`, `decode`, `require_auth`, `sql.identifier`, `.transform(false)`, listen's `onerror`, cancelable `sql.begin`.
+
+## Applies, not ported (minor; each would be a small change)
+
+- cc556f9: with `infer: true`, a `timestamp` in a daylight saving gap is read an hour off (`parse_timestamp` in src/types.ts builds it in year 2000, then `setFullYear`). Listed in the README.
+- #1328: a comma separated port list in a url or PGPORT gives NaN; `?port=abc` isn't checked either.
+- #1356: a Date before year 1 or after 9999 serializes as `toISOString()` writes it, which PostgreSQL refuses.
+- #1383: holes in an array parameter are skipped (`serialize_array` uses `map`), giving `{,x}`.
+- #1346 (2590922): no per-type cap on a message's length (libpq's 30,000 bytes), so a stream out of step can allocate up to 1 GB.
+- 952468b: a COPY chunk of 2 GB or more leaves part of a message in the write buffer.
+- #1341: `insert into x ${sql([])}` builds `insert into x ()` instead of throwing NO_COLUMNS.
+- #1298: the listener connection closes after the last `unlisten()`, so the next `listen()` connects again.
+- The helper look-back in src/build.ts (#1329, #1380, #1365, #1374, #1373, #1376, #1369): mostly throws `x.replace is not a function`, with a few silent cases (`select a in (1,2) as b, ${sql({c:1})}`). A forward tokenizer that blanks comments and string constants fixes most at once, but a naive one made building 3–4× slower on text with comments; blank each appended chunk once in `stringify()` instead.
+
+## Found on the way (not upstream fixes)
+
+- Canceling a fast query pipelined between others cancels the next query instead, 20 of 20 times: `stop(next)` in src/connection.ts sends the request once the query is the head at the client, after the server has run it. Upstream has it too, except with query_timeout. Needs a design decision.
+- Client-only libpq url parameters (`hostaddr`, `passfile`, `service`, `sslcert`, `sslkey`, `sslpassword`, …) go to the server as settings and fail with 42704; `?database=` overrides the startup database while `options.database` says otherwise.
+- `sql.unsafe('… $1 …', [x])` as a fragment drops its parameters (`fragment()` in src/build.ts).
+- `sql.end()` while a connection is in its TLS handshake waits for connect_timeout (`upgrade()` in src/socket.ts unlistens the raw socket).
+- Two savepoints started side by side abort the transaction when both fail (the second is nested in the first on the server).
+- On Deno, COPY backpressure still pauses and resumes the socket, which #1346 says corrupts node:tls reads there.
+- A PANIC is not treated as FATAL in src/connection.ts's close path.
