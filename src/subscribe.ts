@@ -688,10 +688,16 @@ function tuples(
 	return { i: xi, row: transform.row.from ? transform.row.from(row) : row };
 }
 
-function parse_event(x: string) {
-	// Every part is optional, so any string matches
+/**
+ * @param x - a pattern of sql.subscribe(): `operation:schema.table=primary_key`, each part optional
+ * @returns the pattern as the events are keyed: the operation in lower case, or `*`; then `:`, the
+ *          schema (`public` by default) and the table, if a table is given; then `=` and the key
+ */
+export function parse_event(x: string) {
+	// Every part is optional, so any string matches. An operation ends with ":" or the pattern, so
+	// that a table named like `deleted_items` is not read as `delete` and `d_items`.
 	const [, command, path, key] =
-		x.match(/^(\*|insert|update|delete|truncate)?:?([^.]+?\.?[^=]+)?=?(.+)?/i) ?? [];
+		x.match(/^(?:(\*|insert|update|delete|truncate)?(?::|$))?([^=]+)?(?:=(.+))?/i) ?? [];
 
 	return (
 		// Events come with the command in lower case
