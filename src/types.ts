@@ -334,10 +334,16 @@ const shaped_types = {
 		...types.boolean,
 		serialize: shaped((x) => typeof x === "boolean", types.boolean.serialize),
 	},
-	// A number is the milliseconds since the epoch, as v3 wrote it
+	// A number is the milliseconds since the epoch, as v3 wrote it, if a Date can hold it; any other
+	// (NaN, say) goes to the server as written, which refuses it
 	date: {
 		...types.date,
-		serialize: shaped((x) => x instanceof Date || typeof x === "number", types.date.serialize),
+		serialize: shaped(
+			(x) =>
+				x instanceof Date ||
+				(typeof x === "number" && (Math.abs(x) <= 8.64e15 || x === Infinity || x === -Infinity)),
+			types.date.serialize,
+		),
 	},
 	bytea: {
 		...types.bytea,

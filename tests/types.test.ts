@@ -327,11 +327,15 @@ test("A number for a timestamptz, timestamp or date parameter is milliseconds si
 	await using inferring = postgres({ ...options, infer: true });
 	expect([
 		await is(sql`select ${n} = '2026-11-13T11:28:43.252Z'::timestamptz as x`),
+		// Again, with the serializers that the connection keeps for the statement
 		await is(sql`select ${n} = '2026-11-13T11:28:43.252Z'::timestamptz as x`),
 		await is(sql`select ${n}::timestamp = '2026-11-13 11:28:43.252'::timestamp as x`),
 		await is(sql`select ${n} = '2026-11-13'::date as x`),
 		await is(inferring`select ${n} = '2026-11-13T11:28:43.252Z'::timestamptz as x`),
-	]).toEqual([true, true, true, true, true]);
+		// A number that a Date can't hold goes to the server as written
+		await is(sql`select ${NaN}::timestamptz as x`),
+		await is(sql`select ${9e15}::timestamptz as x`),
+	]).toEqual([true, true, true, true, true, "22007", "22008"]);
 });
 
 test("bytea in the escape format is read too (#1382)", async () => {
