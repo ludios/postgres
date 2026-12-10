@@ -262,12 +262,13 @@ test("Too many parameters in a pipelined query rejects only that query", async (
 
 test("Parameter failing to serialize in a pipelined cursor rejects only that query", async () => {
 	await using sql = postgres(options);
-	// Untyped, so that it fails to serialize once the server has described the parameter
+	// Untyped, so that it fails to serialize once the server has described the parameter; the
+	// types of a parameter leave out an object whose toJSON() throws
 	const unserializable = {
 		toJSON() {
 			throw new Error("unserializable");
 		},
-	};
+	} as unknown as string;
 	await sql`select 1`;
 	const results = await Promise.all(
 		[

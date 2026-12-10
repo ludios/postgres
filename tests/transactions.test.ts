@@ -512,12 +512,13 @@ test("Undefined value aborts a pipelined transaction on a reserved connection", 
 
 test("Parameter failing to serialize aborts a pipelined transaction on a reserved connection", async () => {
 	await using sql = postgres(options);
-	// Untyped, so that it fails to serialize once the server has described the parameter
+	// Untyped, so that it fails to serialize once the server has described the parameter; the
+	// types of a parameter leave out an object whose toJSON() throws
 	const unserializable = {
 		toJSON() {
 			throw new Error("unserializable");
 		},
-	};
+	} as unknown as string;
 	await sql`create table test (x int)`;
 	using reserved = await sql.reserve();
 	const results = await Promise.all(
