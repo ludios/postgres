@@ -108,6 +108,13 @@ const cases: Case[] = [
 		[5, { a: 1 }],
 	],
 	["In a Date", (sql) => sql`select 1 where x in ${sql(d1)}`, "select 1 where x in ($1)", [d1]],
+	["In a number", (sql) => sql`select 1 where x in ${sql(5)}`, "select 1 where x in ($1)", [5]],
+	[
+		"In a fragment",
+		(sql) => sql`select 1 where x in ${sql(sql`select ${5}`)}`,
+		"select 1 where x in (select $1)",
+		[5],
+	],
 	[
 		"In a typed value",
 		(sql) => sql`select 1 where x in ${sql(sql.typed(5, 23))}`,

@@ -426,13 +426,18 @@ function is_row(x: unknown): x is Columns {
 }
 
 /**
- * @param first - an array of rows, or one row (an array of values, or an object), or one value that
- *                is an object (see is_value)
+ * @param first - an array of rows, or one row (an array of values, or an object), or one value (a
+ *                primitive, a fragment, or an object that is one value; but neither null nor
+ *                undefined, for which columns() throws)
  * @returns the parenthesized values of each row, separated by commas
  */
 function values_list(first: unknown, rest: unknown[], o: Context) {
 	const rows = Array.isArray(first) && first.length > 0 && is_row(first[0]),
-		row = rows ? first[0] : is_value(first) ? [first] : first,
+		row = rows
+			? first[0]
+			: Array.isArray(first) || is_row(first) || first === null || first === undefined
+				? first
+				: [first],
 		picked = columns(row, rest);
 
 	return values_builder((rows ? first : [row]) as Columns[], picked, o);

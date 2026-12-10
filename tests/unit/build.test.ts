@@ -94,6 +94,15 @@ test("An array with a fragment and an item that is not a fragment throws MIXED_F
 	expect(show(sql`select ${new Array(2)}`)).toEqual(["select $1", [new Array(2)]]);
 });
 
+test("An in list of null or undefined throws, so that it doesn't match nothing without a word", async () => {
+	expect(
+		[
+			() => sql`select 1 where x in ${sql(null as any)}`,
+			() => sql`select 1 where x in ${sql(undefined as any)}`,
+		].map((fn) => thrown(() => fn().text) instanceof TypeError),
+	).toEqual([true, true]);
+});
+
 test("A join has the length of the items it kept", async () => {
 	expect([sql`and`.join([sql`a`, false, sql`b`]).length, sql`and`.join([]).length]).toEqual([2, 0]);
 });
