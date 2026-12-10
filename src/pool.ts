@@ -966,7 +966,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 			setTimeout(() => {
 				c.retiring = why;
 				if (c.inflight === 0 && !c.lease) {
-					void close_connection(c, why);
+					void c.close(why);
 				}
 			}, life * 1000),
 		);
@@ -1201,7 +1201,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 					c.status === "E" ? "a failed transaction (status E)" : "an open transaction (status T)",
 			},
 		);
-		void close_connection(c, "released inside a transaction");
+		void c.close("released inside a transaction");
 	}
 
 	/**
@@ -1244,14 +1244,21 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 	}
 
 	/**
-	 * Closes connection `c` (see Connection.close()). With `unref_sockets`, `c`'s socket keeps the
-	 * process alive again until it closes: only idle connections let the process exit, and an
-	 * `await sql.end()` settles before the process exits.
-	 * @param why - why the pool closes `c`, for the log line of the close
-	 * @returns the promise that Connection.close() returns
+	 * Closes connection `c` for sql.end() or sql.close(), which wait for it to close. With
+	 * `unref_sockets`, `c`'s socket keeps the process alive again until it closes, so that the
+	 * process does not exit before end() or close() settles. (A connection with something in
+	 * flight or a lease holds the process already; a close that the pool starts by itself, such as
+	 * for `idle_timeout`, doesn't hold it, as nobody waits for it.)
+	 * @param c - a connection with nothing in flight and no lease
+	 * @param why - "sql.end() called" or "sql.close() called", for the log line of the close
+	 * @returns the promise that Connection.close() returns, which resolves once `c` has closed
 	 */
-	function close_connection(c: Pooled, why: string) {
-		hold(c);
+	function close_awaited(c: Pooled, why: string) {
+		// Only on the first close: finishing() closes every idle connection again each time one
+		// closes, and Node's Socket.ref() adds a `connect` listener when the socket is destroyed
+		if (!c.closing) {
+			hold(c);
+		}
 		return c.close(why);
 	}
 
@@ -1284,7 +1291,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 		if (left >= 1) {
 			c.idle_timer = unref(setTimeout(() => idled(c, timeout), left));
 		} else {
-			void close_connection(c, "idle for " + timeout + " s");
+			void c.close("idle for " + timeout + " s");
 		}
 	}
 
@@ -1302,7 +1309,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 			}
 		}
 		if (c.inflight === 0 && !c.lease && (c.retiring || (ending && waiting.length === 0))) {
-			void close_connection(c, c.retiring || "sql.end() called");
+			void c.close(c.retiring || "sql.end() called");
 			return;
 		}
 
@@ -1599,7 +1606,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 		if (waiting.length === 0) {
 			for (const c of connections) {
 				if (c.inflight === 0 && !c.lease) {
-					void close_connection(c, "sql.end() called");
+					void close_awaited(c, "sql.end() called");
 				}
 			}
 		}
@@ -1675,7 +1682,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 							c.retiring = "sql.close() called";
 							c.retired.push(r);
 						})
-					: close_connection(c, "sql.close() called"),
+					: close_awaited(c, "sql.close() called"),
 			),
 		);
 	}

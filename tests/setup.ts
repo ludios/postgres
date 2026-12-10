@@ -241,28 +241,35 @@ beforeEach(async () => {
  * Runs `source` as an ES module in a child Node.js process, to see whether that process exits by
  * itself.
  * @param source - the module's source
- * @returns what the child wrote to stdout (trimmed), and whether it exited within 5 seconds (if
- *   not, it was killed)
+ * @returns what the child wrote to stdout and to stderr (each trimmed), whether it exited within 5
+ *   seconds (if not, it was killed), and its exit code (null if it was killed or did not exit)
  */
 export async function exits(source: string) {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "exits-")),
 		file = path.join(dir, "x.mjs");
 	fs.writeFileSync(file, source);
 	const child = spawn(process.execPath, [file], { env: process.env });
-	let out = "";
+	let out = "",
+		err = "";
 	child.stdout.on("data", (x) => {
 		out += x;
 	});
-	const exited = await new Promise<boolean>((resolve) => {
-		const timer = setTimeout(() => {
-			child.kill();
-			resolve(false);
-		}, 5000);
-		child.on("exit", () => {
-			clearTimeout(timer);
-			resolve(true);
-		});
+	child.stderr.on("data", (x) => {
+		err += x;
 	});
+	// "close", not "exit": by then, stdout and stderr have been read to their end
+	const { exited, code } = await new Promise<{ exited: boolean; code: number | null }>(
+		(resolve) => {
+			const timer = setTimeout(() => {
+				child.kill();
+				resolve({ exited: false, code: null });
+			}, 5000);
+			child.on("close", (exit_code) => {
+				clearTimeout(timer);
+				resolve({ exited: true, code: exit_code });
+			});
+		},
+	);
 	fs.rmSync(dir, { recursive: true, force: true });
-	return { out: out.trim(), exited };
+	return { out: out.trim(), err: err.trim(), exited, code };
 }

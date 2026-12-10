@@ -1582,23 +1582,23 @@ test("unref_sockets lets the process exit while connections are idle", async () 
 }, 20_000);
 
 test("unref_sockets lets `await sql.end()` and `await sql.close()` settle", async () => {
+	// 30 idle connections: if each pass of finishing() ref'd every socket again, Node would warn
+	// on stderr about too many `connect` listeners (12 connections were too few to show it)
 	const script = (method: "end" | "close") =>
 		[
 			"const postgres = (await import(" +
 				JSON.stringify(new URL("../src/index.ts", import.meta.url).href) +
 				")).default",
-			"const sql = postgres(" + JSON.stringify({ ...options, unref_sockets: true }) + ")",
-			"await sql`select 1`",
+			"const sql = postgres(" + JSON.stringify({ ...options, max: 30, unref_sockets: true }) + ")",
+			"const reserved = await Promise.all(Array.from({ length: 30 }, () => sql.reserve()))",
+			"reserved.forEach((r) => r.release())",
 			`await sql.${method}()`,
 			'console.log("done")',
 		].join("\n");
-	const [ended, closed] = await Promise.all([exits(script("end")), exits(script("close"))]);
-	expect([ended.out, ended.exited, closed.out, closed.exited]).toEqual([
-		"done",
-		true,
-		"done",
-		true,
-	]);
+	const ended = await exits(script("end"));
+	const closed = await exits(script("close"));
+	const done = { out: "done", err: "", exited: true, code: 0 };
+	expect([ended, closed]).toEqual([done, done]);
 }, 20_000);
 
 test("unref_sockets lets the process exit after a connection waited for the types to load", async () => {
