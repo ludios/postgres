@@ -267,10 +267,10 @@ function attempt(options: Options, host: string | null, port: number, signal: Si
 						socket,
 					}),
 					parameters: Record<string, string> = {},
-					frames = p.Frames(frame, false, (error) => {
-						refuse(error);
-						socket.destroy();
-					}),
+					// Only refused: the attempt destroys the socket once it has settled with the error. A
+					// socket destroyed first may close at once (as on Cloudflare Workers), which settles the
+					// attempt with CONNECTION_CLOSED instead
+					frames = p.Frames(frame, false, refuse),
 					rows: string[] = [];
 
 				let probing = false,
@@ -332,10 +332,7 @@ function attempt(options: Options, host: string | null, port: number, signal: Si
 						);
 					}
 					authing = authing.then(() => auth(x)).then((reply) => reply && socket.write(reply));
-					authing.catch((error) => {
-						refuse(error);
-						socket.destroy();
-					});
+					authing.catch(refuse);
 				}
 
 				function once_authenticated(x: string, rest: Buffer) {

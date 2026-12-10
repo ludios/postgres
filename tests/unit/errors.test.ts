@@ -1,4 +1,5 @@
 import util from "util";
+import { EventEmitter } from "events";
 import { expect, test } from "vitest";
 import { PostgresError, copy_error, query_error } from "../../src/errors.ts";
 import type { Failure } from "../../src/errors.ts";
@@ -82,4 +83,43 @@ test("Not tagged error has a code", async () => {
 		.then(() => sql("select 1"))
 		.catch((x) => x);
 	expect(e.code).toBe("NOT_TAGGED_CALL");
+});
+
+/**
+ * @param reply - what the socket answers the startup message with
+ * @returns a socket whose destroy() emits close before it returns, as the sockets of Cloudflare
+ *   Workers do
+ */
+function closing(reply: Buffer) {
+	const x: any = new EventEmitter();
+	x.write = () => {
+		setImmediate(() => x.emit("data", reply));
+		return true;
+	};
+	x.destroy = () => x.emit("close");
+	x.end = x.pause = x.resume = x.setKeepAlive = () => {};
+	return x;
+}
+
+/** @returns the code of the error that a query gets from a startup that `reply` fails */
+async function startup_error(reply: Buffer, options: Record<string, unknown> = {}) {
+	const sql = postgres({
+		socket: () => closing(reply),
+		ssl: false,
+		max: 1,
+		connect_timeout: 1,
+		...options,
+	});
+	const e = await sql`select 1`.catch((x: Failure) => x);
+	await sql.end({ timeout: 0 });
+	return e.code;
+}
+
+test("A startup error survives a socket that closes in destroy() (#1349)", async () => {
+	expect([
+		// AuthenticationCleartextPassword, which channel_binding: "require" refuses
+		await startup_error(Buffer.from([82, 0, 0, 0, 8, 0, 0, 0, 3]), { channel_binding: "require" }),
+		// An Authentication message too short for its type
+		await startup_error(Buffer.from([82, 0, 0, 0, 1])),
+	]).toEqual(["CHANNEL_BINDING_REQUIRED", "PROTOCOL_ERROR"]);
 });
