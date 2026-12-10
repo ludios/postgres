@@ -334,6 +334,28 @@ test("A number for a timestamptz, timestamp or date parameter is milliseconds si
 	]).toEqual([true, true, true, true, true]);
 });
 
+test("bytea in the escape format is read too (#1382)", async () => {
+	const hex = await sql.begin(async (tx) => {
+		await tx`set local bytea_output = 'escape'`;
+		const text = `select decode('41425c00017fff', 'hex') as scalar,
+			array[decode('41425c00017fff', 'hex'), decode('', 'hex')] as parts`;
+		// The simple protocol, and a new statement, whose first run reads its columns as text
+		const [simple] = await tx.unsafe(text);
+		const [extended] = await tx.unsafe(text, [], { prepare: true });
+		return [simple.scalar, ...simple.parts, extended.scalar, ...extended.parts].map((x: Buffer) =>
+			x.toString("hex"),
+		);
+	});
+	expect(hex).toEqual([
+		"41425c00017fff",
+		"41425c00017fff",
+		"",
+		"41425c00017fff",
+		"41425c00017fff",
+		"",
+	]);
+});
+
 test("Date before year 100", async () => {
 	await using sql = postgres({ ...options, connection: { TimeZone: "UTC" } });
 	const [{ x }] = await sql`select '0050-06-15 12:30:00+00'::timestamptz as x`;

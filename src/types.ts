@@ -123,9 +123,27 @@ export const types = {
 		to: 17,
 		from: [17],
 		serialize: (x: Uint8Array) => "\\x" + Buffer.from(x).toString("hex"),
-		parse: (x: string) => Buffer.from(x.slice(2), "hex"),
+		parse: parse_bytea,
 	},
 } satisfies Record<string, PostgresType>;
+
+/**
+ * @param x - a bytea in the text format: hex (`\x`, then two hex digits for each byte), which the
+ *            server sends by default, or escape (with `bytea_output = 'escape'`), where a byte is
+ *            itself, `\\` for a backslash, or a backslash and three octal digits
+ * @returns its bytes
+ */
+function parse_bytea(x: string) {
+	if (x.startsWith("\\x")) {
+		return Buffer.from(x.slice(2), "hex");
+	}
+	return Buffer.from(
+		x.replace(/\\(?:\\|[0-3][0-7]{2})/g, (escape) =>
+			escape.length === 2 ? "\\" : String.fromCharCode(parseInt(escape.slice(1), 8)),
+		),
+		"latin1",
+	);
+}
 
 const dates = { 1082: parse_date, 1114: parse_timestamp, 1184: parse_timestamptz };
 

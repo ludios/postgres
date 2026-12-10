@@ -13,6 +13,30 @@ const local = (year: number, month: number, day = 1, h = 0, m = 0, s = 0, ms = 0
 	return x;
 };
 
+/**
+ * @returns `bytes` as PostgreSQL writes a bytea with `bytea_output = 'escape'`: a backslash as two,
+ * any other byte from 0x20 to 0x7e as itself, and the rest as a backslash and three octal digits
+ */
+const escaped = (bytes: Uint8Array) =>
+	[...bytes]
+		.map((b) =>
+			b === 0x5c
+				? "\\\\"
+				: b >= 0x20 && b <= 0x7e
+					? String.fromCharCode(b)
+					: "\\" + b.toString(8).padStart(3, "0"),
+		)
+		.join("");
+
+test("A bytea in the escape format parses to its bytes, as one in hex does", async () => {
+	fc.assert(
+		fc.property(fc.uint8Array(), (bytes) => {
+			expect(parse(17, escaped(bytes))).toEqual(Buffer.from(bytes));
+			expect(parse(17, serialize(17, bytes))).toEqual(Buffer.from(bytes));
+		}),
+	);
+});
+
 test("Parse scalars as v3 does", async () => {
 	expect([
 		parse(21, "1"),
