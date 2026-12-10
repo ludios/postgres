@@ -117,12 +117,7 @@ function stringify(q: Query, o: Context) {
 }
 
 function part(before: string, x: unknown, o: Context, after = "") {
-	if (
-		x instanceof Builder ||
-		x instanceof Identifier ||
-		is_fragment(x) ||
-		(Array.isArray(x) && is_fragment(x[0]))
-	) {
+	if (x instanceof Builder || x instanceof Identifier || is_fragment(x) || is_fragments(x)) {
 		o.dynamic = true;
 	}
 
@@ -136,7 +131,7 @@ function part(before: string, x: unknown, o: Context, after = "") {
 					? fragment(x, o)
 					: x instanceof Identifier
 						? x.value
-						: Array.isArray(x) && is_fragment(x[0])
+						: is_fragments(x)
 							? x.reduce((acc, f) => acc + " " + fragment(f, o), "")
 							: value(x, o);
 }
@@ -164,6 +159,14 @@ function spaced(a: string, b: string) {
 
 function is_fragment(x: unknown): x is Query {
 	return typeof x === "object" && x !== null && is_query in x;
+}
+
+/**
+ * @returns whether `x` is an array of fragments, each of which goes into the query as SQL text. An
+ * array with any other item is a value, so that no item can put text of its own into the query.
+ */
+function is_fragments(x: unknown): x is Query[] {
+	return Array.isArray(x) && x.length > 0 && x.every(is_fragment);
 }
 
 function fragment(q: Query, o: Context) {

@@ -75,6 +75,16 @@ test("An array with a raw array of its own is a tagged template", async () => {
 	expect(show(sql(strings as unknown as TemplateStringsArray, 1))).toEqual(["select $1 as x", [1]]);
 });
 
+test("An array of fragments with an item that is not a fragment is a value, not SQL text", async () => {
+	const evil = JSON.parse('{"strings": ["1; drop table users --"]}');
+	const q = sql`select * from t where ${[sql`a = 1`, evil]}`;
+	expect(q.text).toBe("select * from t where $1");
+	expect(show(sql`select * from t where ${[sql`a = 1`, sql`and b = 2`]}`)).toEqual([
+		"select * from t where  a = 1 and b = 2",
+		[],
+	]);
+});
+
 test("A join has the length of the items it kept", async () => {
 	expect([sql`and`.join([sql`a`, false, sql`b`]).length, sql`and`.join([]).length]).toEqual([2, 0]);
 });
