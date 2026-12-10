@@ -229,6 +229,9 @@ const builders: Record<Kind, Helper> = {
 };
 
 function call(first: unknown, rest: unknown[], o: Context) {
+	if (is_value(first)) {
+		return value(first, o);
+	}
 	if (first === null || typeof first !== "object" || Array.isArray(first) || is_fragment(first)) {
 		return select(first, rest, o);
 	}
@@ -401,25 +404,29 @@ function values_builder(first: Columns[], picked: string[], o: Context) {
 }
 
 /**
- * @returns whether `x` is a row of a helper, whose fields are its values: an object that is neither
- * a fragment nor one value (a Date, bytes, or a value from `sql.typed()` or `sql.json()`)
+ * @returns whether `x`, though an object, is one value: a Date, bytes, or a value from
+ * `sql.typed()` or `sql.json()`
  */
-function is_row(x: unknown): x is Columns {
-	return (
-		x !== null &&
-		typeof x === "object" &&
-		!is_fragment(x) &&
-		!(x instanceof Date || x instanceof Uint8Array || x instanceof Parameter)
-	);
+function is_value(x: unknown) {
+	return x instanceof Date || x instanceof Uint8Array || x instanceof Parameter;
 }
 
 /**
- * @param first - an array of rows, or one row (an array of values, or an object), or one value
+ * @returns whether `x` is a row of a helper, whose fields are its values: an object that is neither
+ * a fragment nor one value
+ */
+function is_row(x: unknown): x is Columns {
+	return x !== null && typeof x === "object" && !is_fragment(x) && !is_value(x);
+}
+
+/**
+ * @param first - an array of rows, or one row (an array of values, or an object), or one value that
+ *                is an object (see is_value)
  * @returns the parenthesized values of each row, separated by commas
  */
 function values_list(first: unknown, rest: unknown[], o: Context) {
 	const rows = Array.isArray(first) && first.length > 0 && is_row(first[0]),
-		row = rows ? first[0] : Array.isArray(first) || is_row(first) ? first : [first],
+		row = rows ? first[0] : is_value(first) ? [first] : first,
 		picked = columns(row, rest);
 
 	return values_builder((rows ? first : [row]) as Columns[], picked, o);

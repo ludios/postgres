@@ -338,6 +338,12 @@ const cases: Case[] = [
 		[1, 2],
 	],
 	[
+		"A Date or a typed value in a function call is one argument",
+		(sql) => sql`select f(${sql(d1)}), g(${sql(sql.typed(5, 23))})`,
+		"select f($1), g($2)",
+		[d1, 5],
+	],
+	[
 		"Named arguments with picked keys",
 		(sql) => sql`select s.f(${sql({ a: 1, b: 2 }, "b")})`,
 		'select s.f("b" => $1)',
