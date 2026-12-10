@@ -1,5 +1,6 @@
 import { EventEmitter } from "events";
-import { expect, test } from "vitest";
+import tls from "tls";
+import { expect, test, vi } from "vitest";
 import { Socket, secured } from "../../src/socket.ts";
 import type { RawSocket } from "../../src/socket.ts";
 import type { Options } from "../../src/index.ts";
@@ -30,6 +31,18 @@ function fake() {
  *   `onread: true` unless `x` says otherwise, as parse_options() gives
  */
 const opts = (x: Partial<Options>) => ({ onread: true, ...x }) as Options;
+
+test("An upgrade to TLS checks the certificate against an IP host, not localhost", async () => {
+	// Node 22 and 24 check against `localhost` when neither `host` nor `servername` is given
+	const connect = vi.spyOn(tls, "connect").mockImplementation(() => fake() as any);
+	try {
+		const socket = await Socket(opts({ socket: () => fake() }), "127.0.0.1", 5432);
+		void socket.upgrade();
+		expect(connect.mock.calls[0][0]).toMatchObject({ host: "127.0.0.1", servername: undefined });
+	} finally {
+		connect.mockRestore();
+	}
+});
 
 test("Socket takes the user socket", async () => {
 	const raw = fake(),

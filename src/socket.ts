@@ -248,6 +248,8 @@ function wrap(socket: RawSocket, host: string | null) {
 			unlisten();
 			const secure = tls.connect({
 				socket,
+				// The name to check the certificate against when `servername` is left out, as for an IP
+				host: host ?? undefined,
 				servername: net.isIP(host || "") ? undefined : (host ?? undefined),
 				...options,
 			});
