@@ -960,6 +960,42 @@ test("A savepoint that has ended can't start a savepoint or roll back", async ()
 	});
 });
 
+test("rollback() on a savepoint in one that has rolled back sends nothing, and the transaction goes on", async () => {
+	const [x] = await sql.begin(async (tx) => {
+		let code: unknown = null;
+		await tx
+			.savepoint(async (outer) => {
+				await outer.savepoint(async (inner) => {
+					await outer.rollback();
+					code = await inner.rollback().catch((e) => e.code);
+				});
+			})
+			.catch(() => {});
+		expect(code).toBe("TRANSACTION_ROLLED_BACK");
+		return tx`select 1 as x`;
+	});
+	expect(x).toEqual({ x: 1 });
+});
+
+test("A savepoint whose callback has returned rejects a late rollback(), which would undo later work", async () => {
+	await sql`create table test (x int)`;
+	await using _drop = defer(() => sql`drop table test`);
+	let code: unknown = null;
+	await sql.begin(async (tx) => {
+		let late!: TransactionSql;
+		await tx.savepoint(async (sp) => {
+			late = sp;
+			await sp`insert into test values (1)`;
+		});
+		await tx`insert into test values (2)`;
+		code = await late.rollback().catch((e) => e.code);
+	});
+	expect([code, (await sql`select x from test order by x`).map((r) => r.x)]).toEqual([
+		"UNSAFE_TRANSACTION",
+		[1, 2],
+	]);
+});
+
 test("Queries in a Promise.all inside a transaction are pipelined in the order they were made (#951)", async () => {
 	/**
 	 * A hook for proxy_to_server() that delays what each side sends by 50 ms, so that a round trip

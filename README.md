@@ -1722,7 +1722,7 @@ There are also the following errors specifically for this library.
 
 To ensure statements in a transaction runs on the same connection (which is required for them to run inside the transaction), you must use [`sql.begin(...)`](#transactions), a [reserved connection](#reserving-connections) or only allow a single connection in options (`max: 1`). A query on the pool that leaves its connection in a transaction is rolled back and rejected with this error. A query that looks like it may start a transaction runs alone on its connection, so no other query ends up in it, and one that opens and closes its own transaction, such as a migration file with `BEGIN` and `COMMIT`, runs as it is.
 
-A query, savepoint or `rollback()` on the `sql` of a transaction or savepoint that has ended, or is ending, also rejects with this error: once `sql.begin` sends its `COMMIT` or `ROLLBACK`, or a savepoint its `ROLLBACK TO`, what the callback sends after that would run outside of it.
+A query, savepoint or `rollback()` on the `sql` of a transaction or savepoint that has ended, or is ending, also rejects with this error: once `sql.begin` sends its `COMMIT` or `ROLLBACK`, or a savepoint its `ROLLBACK TO`, or once a savepoint's callback has returned, what the callback sends after that would run outside of it.
 
 ##### UNDEFINED_VALUE
 > Undefined values are not allowed

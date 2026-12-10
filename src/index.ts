@@ -309,7 +309,8 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 			};
 			let result: unknown,
 				// Whether this scope's COMMIT, PREPARE TRANSACTION, ROLLBACK or ROLLBACK TO is to be
-				// sent, after which a query of the callback's would run outside the scope
+				// sent, or its callback (a savepoint's) has returned, after which a query of the
+				// callback's would run outside the scope
 				ending = false;
 
 			if (above()) {
@@ -355,15 +356,20 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 			scoped.savepoint = savepoint;
 			scoped.begin = nested;
 			scoped.rollback = () => {
-				if (!did.rolled && over()) {
-					return Promise.reject(ended());
-				}
-				return (
-					did.rolled ||
-					(did.rolled = control(lease, name ? "rollback to " + identifier(name) : "rollback").then(
+				if (!did.rolled) {
+					// A ROLLBACK TO of a savepoint that the server has destroyed would fail, which aborts
+					// the transaction; and one of a savepoint that has ended would undo what came after
+					if (above()) {
+						return Promise.reject(rolled_back());
+					}
+					if (over()) {
+						return Promise.reject(ended());
+					}
+					did.rolled = control(lease, name ? "rollback to " + identifier(name) : "rollback").then(
 						() => {},
-					))
-				);
+					);
+				}
+				return did.rolled;
 			};
 			scoped.prepare = (x: string) => {
 				if (inside) {
@@ -452,6 +458,9 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 						"The server rolled back the transaction instead of committing it",
 					);
 				}
+			} else {
+				// A savepoint ends with its callback: what its `sql` sends later would run outside it
+				ending = true;
 			}
 
 			return result;
