@@ -28,12 +28,13 @@ export type Handler = ((q: Query) => void) & {
 export type QueryOptions = { simple?: boolean; prepare?: boolean };
 
 /**
- * @param x - the first argument of a call of `sql` or of `sql.savepoint`
- * @returns whether `x` holds the strings of a tagged template: an array with a `raw` array. An
- * object with a `raw` array, as `JSON.parse` can make from untrusted input, does not.
+ * @param x - any value that may be the strings of a tagged template
+ * @returns whether `x` is an array with a `raw` array of its own, as the strings of a tagged template
+ * are. A plain object with a `raw` array, as `JSON.parse` can make from untrusted input, is not one,
+ * and neither is an array that only inherits `raw`, as from a polluted `Object.prototype`.
  */
 export function is_template(x: unknown): x is TemplateStringsArray {
-	return Array.isArray(x) && Array.isArray((x as unknown as TemplateStringsArray).raw);
+	return Array.isArray(x) && Object.hasOwn(x, "raw") && Array.isArray((x as any).raw);
 }
 
 /** The callback of a cursor: called with each batch of rows; may return CLOSE to stop */

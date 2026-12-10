@@ -860,6 +860,15 @@ test("A tagged savepoint runs its query in a savepoint", async () => {
 	expect(x.x).toBe(1);
 });
 
+test("A savepoint label that is an object with a raw array, as from JSON, is never run as SQL", async () => {
+	const label = JSON.parse('{"raw": [], "0": "select 42 as injected"}');
+	const [x] = await sql.begin((tx) => tx.savepoint(label, (sp) => sp`select 1 as x`));
+	expect(x).toEqual({ x: 1 });
+	// Without a callback, the label is taken for the callback
+	const alone = await sql.begin((tx) => (tx as any).savepoint(label)).catch((e) => e);
+	expect(alone).toBeInstanceOf(TypeError);
+});
+
 test("Queries in a Promise.all inside a transaction are pipelined in the order they were made (#951)", async () => {
 	/**
 	 * A hook for proxy_to_server() that delays what each side sends by 50 ms, so that a round trip

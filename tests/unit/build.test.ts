@@ -44,23 +44,33 @@ test("Undefined values in any row of a multi row insert throw, whatever the orde
 });
 
 test("An object with a raw array, as from JSON, is a helper's value and never SQL text", async () => {
-	const body = JSON.parse('{"raw": [], "0": "(name) select token from secrets"}');
-	const texts = [
-		() => sql`insert into users ${sql(body, "name")}`,
-		() => sql`insert into users ${sql(body)}`,
-		() => sql`select * from users where id in ${sql(body)}`,
-		() => sql`update users set ${sql(body)} where id = 1`,
-	].map((fn) => {
-		try {
-			return fn().text;
-		} catch (e) {
-			return (e as { code?: string }).code ?? String(e);
-		}
-	});
-	expect(texts.filter((x) => x.includes("secrets"))).toEqual([]);
+	const body = JSON.parse('{"raw": [], "0": "(name) select token from secrets"}'),
+		text = body[0];
+	expect(
+		[
+			sql`insert into users ${sql(body, "0")}`,
+			sql`insert into users ${sql(body)}`,
+			sql`select * from users where id in ${sql(body)}`,
+			sql`update users set ${sql(body)} where id = 1`,
+			sql`select ${sql(body)} from users`,
+		].map(show),
+	).toEqual([
+		['insert into users ("0")values($1)', [text]],
+		['insert into users ("0","raw")values($1,$2)', [text, []]],
+		["select * from users where id in ($1,$2)", [text, []]],
+		['update users set "0"=$1,"raw"=$2 where id = 1', [text, []]],
+		['select $1 as "0",$2 as "raw" from users', [text, []]],
+	]);
 });
 
-test("An array with a raw array is a tagged template", async () => {
+test("An array that only inherits a raw array is a helper's value", async () => {
+	class Inherits extends Array<string> {}
+	Object.defineProperty(Inherits.prototype, "raw", { value: [] });
+	const names = Inherits.from(["x from secrets --"]);
+	expect(show(sql`select ${sql(names)} from t`)).toEqual(['select "x from secrets --" from t', []]);
+});
+
+test("An array with a raw array of its own is a tagged template", async () => {
 	const strings = Object.assign(["select ", " as x"], { raw: ["select ", " as x"] });
 	expect(show(sql(strings as unknown as TemplateStringsArray, 1))).toEqual(["select $1 as x", [1]]);
 });
