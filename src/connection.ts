@@ -1684,7 +1684,10 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return;
 		}
 		item.query.source = item;
-		result.columns = result.columns || item.columns;
+		// The RowDescription gave each result of a simple query its columns; one after it has none
+		if (item.kind !== "simple") {
+			result.columns = result.columns || item.columns;
+		}
 
 		if (item.kind === "simple") {
 			finalize_copy(item, command, count);

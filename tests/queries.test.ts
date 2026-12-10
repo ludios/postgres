@@ -556,3 +556,14 @@ test("A deferred constraint failing at the end of an implicit transaction reject
 	];
 	expect(codes).toEqual(["23505", "23505", 1]);
 });
+
+test("A command after a select in a multi-statement simple query has no columns (#1321)", async () => {
+	const results = (await sql.unsafe(
+		"begin read only; select 1 as a where false; rollback",
+	)) as unknown as { command: string; columns: { name: string }[] | null }[];
+	expect(results.map((x) => [x.command, x.columns?.map((c) => c.name) ?? null])).toEqual([
+		["BEGIN", null],
+		["SELECT", ["a"]],
+		["ROLLBACK", null],
+	]);
+});
