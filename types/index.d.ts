@@ -173,6 +173,12 @@ declare namespace postgres {
 		negotiated?: boolean;
 		/** Set by the library's own sockets; leave it unset, and say with `negotiated` whether the socket did TLS */
 		secure?: boolean;
+		/**
+		 * Set when the other end hangs if a query that waited for its parameter types comes together
+		 * with the next query, as Cloudflare Hyperdrive does: the connection then sends the next query
+		 * once that one is done. Always on in Cloudflare Workers.
+		 */
+		serial?: boolean;
 	}
 
 	interface Options<T extends Record<string, PostgresType> = {}> {

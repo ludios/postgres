@@ -31,6 +31,12 @@ export type RawSocket = net.Socket & {
 	 * says which)
 	 */
 	negotiated?: boolean;
+	/**
+	 * Whether the connection is to write nothing after a query that waited for its parameter types
+	 * until that query is done, because the other end hangs when the query's Bind, Execute and Sync
+	 * come together with the next query, as Cloudflare Hyperdrive does. Always on Cloudflare Workers.
+	 */
+	serial?: boolean;
 	/** Called with each chunk that `onread` reads */
 	ondata?: (x: Buffer) => void;
 	getPeerCertificate?: tls.TLSSocket["getPeerCertificate"];
@@ -159,6 +165,9 @@ function wrap(socket: RawSocket, host: string | null) {
 		},
 		get negotiated() {
 			return socket.secure === true || socket.negotiated === true;
+		},
+		get serial() {
+			return workers || socket.serial === true;
 		},
 		/**
 		 * Whether the socket carries TLS: since upgrade(), as `secure` says, or (a socket of the

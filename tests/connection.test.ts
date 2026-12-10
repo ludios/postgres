@@ -470,6 +470,43 @@ test("multiple queries before connect", async () => {
 	expect(xs.map((x) => x[0].x)).toEqual([1, 2, 3, 4]);
 });
 
+test("A query after one that waited for its parameter types waits for it on a serial socket (#1319)", async () => {
+	/** @returns the type of each message in `data`, a chunk that the client writes */
+	const types = (data: Buffer) => {
+		let x = "";
+		for (let i = 0; i < data.length; i += 1 + data.readInt32BE(i + 1)) {
+			x += String.fromCharCode(data[i]);
+		}
+		return x;
+	};
+	const result = [];
+	for (const serial of [false, true]) {
+		let writes: string[] | null = null;
+		await using sql = postgres({
+			...options,
+			max: 1,
+			fetch_types: false,
+			socket: () => {
+				const raw = Object.assign(net.connect(pg_port, "localhost"), { serial });
+				const write = raw.write.bind(raw) as (data: Buffer, ...rest: any[]) => boolean;
+				raw.write = ((data: Buffer, ...rest: any[]) => {
+					writes?.push(types(data));
+					return write(data, ...rest);
+				}) as typeof raw.write;
+				return raw;
+			},
+		});
+		await sql`select 1`;
+		writes = [];
+		await Promise.all([
+			sql.unsafe("select $1::text as x", ["a"]),
+			sql.unsafe("select $1::text as x", ["b"]),
+		]);
+		result.push(writes.join("|"));
+	}
+	expect(result).toEqual(["PDH|BESPDH|BES", "PDH|BES|PDH|BES"]);
+});
+
 test("Custom socket", async () => {
 	let result;
 	const sql = postgres({

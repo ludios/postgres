@@ -174,6 +174,8 @@ export type QueryExchange = UserBase &
 		formats: number[] | null;
 		/** Whether the exchange waits for the server's description before it binds */
 		describing: boolean;
+		/** Whether the exchange bound after it waited for the server's description */
+		described: boolean;
 		/** Whether the exchange learns the description for its entry */
 		learn: boolean;
 		/** For a retry: whether the description must be compared with the previous entry's */
@@ -469,7 +471,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	}
 
 	function refresh() {
-		if (blocker && !holds(blocker)) {
+		if (blocker && !holds(blocker, socket.serial)) {
 			blocker = null;
 		}
 		release();
@@ -575,7 +577,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		} else if (x.kind === "describe" && x.onwrite !== null) {
 			x.onwrite();
 		}
-		if (holds(x)) {
+		if (holds(x, socket.serial)) {
 			blocker = x;
 		}
 		if (user(x) && x.kind !== "local" && x.trace) {
@@ -949,6 +951,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 
 	function described(x: QueryExchange) {
 		x.describing = false;
+		x.described = true;
 		// The server drops a cancel request that comes while it waits for the rest of the query, so
 		// the query is not written at all
 		if (x.stopped) {
@@ -1485,7 +1488,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 				abandon(failure);
 			}
 		}
-		if (blocker && !holds(blocker)) {
+		if (blocker && !holds(blocker, socket.serial)) {
 			blocker = null;
 			release();
 		}
@@ -2432,13 +2435,16 @@ function finalize_copy(item: CopyExchange, command: string, count: number | null
 }
 
 /**
+ * @param serial - whether the socket is to carry nothing behind a query that waited for its
+ *   description until that query is done (see `serial` in socket.ts)
  * @returns whether nothing may be written behind exchange `x` yet. A COPY holds
  * the connection until its ReadyForQuery, so that no query waits behind a slow
  * reader of its stream, and so that cancelling it can't hit another query.
  */
-function holds(x: Exchange) {
+function holds(x: Exchange, serial: boolean) {
 	return (
-		(x.kind === "query" && (x.describing || (unnamed_cursor(x) && !x.synced))) ||
+		(x.kind === "query" &&
+			(x.describing || (unnamed_cursor(x) && !x.synced) || (serial && x.described && !x.done))) ||
 		(x.error !== null && !x.done) ||
 		(x.streaming && !x.done) ||
 		(x.alone && !x.done)
@@ -2627,6 +2633,7 @@ function QueryExchange(query: Query, lease: Lease | null, statement: Statement):
 		params: null,
 		formats: null,
 		describing: false,
+		described: false,
 		learn: false,
 		verify: false,
 		bound: false,
