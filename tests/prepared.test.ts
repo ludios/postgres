@@ -602,3 +602,19 @@ test("A cached prepared statement does not keep the rows of the query that prepa
 		await pool`select count(*)::int as n from pg_prepared_statements where statement like 'select repeat%'`;
 	expect([refs[0].deref() === undefined, n]).toEqual([true, options.prepare === false ? 0 : 1]);
 });
+
+test("A prepared query whose execution raises 26000 runs once (#1377)", async () => {
+	await using sql = postgres({ ...options, max: 1 });
+	await sql`create temp sequence calls`;
+	await sql`
+		create function pg_temp.f() returns void language plpgsql as $$
+		begin
+			perform nextval('calls');
+			raise invalid_sql_statement_name;
+		end
+		$$
+	`;
+	const error = await sql`select pg_temp.f()`.catch((e) => e);
+	const [{ x }] = await sql`select last_value::int as x from calls`;
+	expect([error.code, x]).toEqual(["26000", 1]);
+});

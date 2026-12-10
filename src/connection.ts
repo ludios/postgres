@@ -1985,6 +1985,13 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return;
 		}
 
+		// After BindComplete, the server found the statement, so the error came from running the
+		// query, a 26000 too (from a function that the query calls, say), and it must not run again
+		if (x.bound) {
+			settle_error(x, error);
+			return;
+		}
+
 		if (error.code === "26000") {
 			drop(entry);
 			again_or_fail(
@@ -1993,11 +2000,6 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 				"prepared statement {name} no longer exists on connection {id} to {target}; retrying the query with a new one",
 				entry.name,
 			);
-			return;
-		}
-
-		if (x.bound) {
-			settle_error(x, error);
 			return;
 		}
 
