@@ -485,3 +485,21 @@ test("A streaming query that cannot be built does not hold its connection as a C
 	]);
 	expect([code, x]).toEqual(["UNDEFINED_VALUE", 1]);
 });
+
+test("A COPY read that fails with its first rows rejects its pipeline and throws nothing (#1370)", async () => {
+	const uncaught: unknown[] = [];
+	const on = (e: unknown) => uncaught.push(e);
+	process.on("uncaughtException", on);
+	try {
+		const readable =
+			await sql`copy (select 1 / x from generate_series(0, 1) x) to stdout`.readable();
+		const error = await pipeline(
+			readable,
+			new stream.Writable({ write: (chunk, encoding, callback) => callback() }),
+		).catch((e) => e);
+		await delay(50);
+		expect([error.code, uncaught]).toEqual(["22012", []]);
+	} finally {
+		process.off("uncaughtException", on);
+	}
+});

@@ -1813,8 +1813,12 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		// First, so that the stream's destroy knows that the server has already failed the COPY
 		fail(item, error);
 		if (item.kind === "query" || item.kind === "simple") {
-			if (item.stream) {
-				item.stream.destroy(error);
+			const stream = item.stream;
+			if (stream) {
+				// A turn later: a stream that came in the same read as this error has not reached the
+				// caller yet, so an error event now would have no listener and crash the process
+				item.stream = null;
+				timers.setImmediate(() => stream.destroy(error));
 			}
 			if (item.final) {
 				item.final(error);
