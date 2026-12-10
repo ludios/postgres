@@ -82,6 +82,8 @@ function Stream(raw: Socket, secure: boolean, host: string, port: number) {
 	Object.assign(x, {
 		secure,
 		negotiated: true,
+		// Hyperdrive hangs on a query that comes together with the rest of a described one
+		serial: true,
 		destroyed: false,
 		write(data: Buffer) {
 			if (closed) {

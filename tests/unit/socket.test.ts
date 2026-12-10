@@ -59,6 +59,25 @@ test("onread is used on Node.js, Bun and Deno from 2.8 (#1346)", async () => {
 	).toEqual([true, true, true, false, false, true, true, false]);
 });
 
+test("A socket of the application's stays serial after an upgrade to TLS", async () => {
+	const connect = vi.spyOn(tls, "connect").mockImplementation(() => {
+		const secure = fake();
+		setImmediate(() => secure.emit("secureConnect"));
+		return secure as any;
+	});
+	try {
+		const socket = await Socket(
+			opts({ socket: () => Object.assign(fake(), { serial: true }) }),
+			"localhost",
+			5432,
+		);
+		await socket.upgrade();
+		expect(socket.serial).toBe(true);
+	} finally {
+		connect.mockRestore();
+	}
+});
+
 test("Socket takes the user socket", async () => {
 	const raw = fake(),
 		socket = await Socket(opts({ socket: () => raw }), "localhost", 5432);

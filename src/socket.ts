@@ -156,6 +156,8 @@ function connect(
 }
 
 function wrap(socket: RawSocket, host: string | null) {
+	// Read before upgrade() puts a TLSSocket, which doesn't have it, in place of `socket`
+	const serial = workers || socket.serial === true;
 	let closed = false,
 		failure: Error | null = null,
 		// Whether upgrade() has put TLS on the socket
@@ -182,7 +184,7 @@ function wrap(socket: RawSocket, host: string | null) {
 			return socket.secure === true || socket.negotiated === true;
 		},
 		get serial() {
-			return workers || socket.serial === true;
+			return serial;
 		},
 		/**
 		 * Whether the socket carries TLS: since upgrade(), as `secure` says, or (a socket of the

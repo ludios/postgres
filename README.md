@@ -1180,7 +1180,7 @@ const sql = postgres('postgres://username:password@host:port/database', {
   fetch_types          : true,          // Fetches array types and other types it does not know
   publications         : 'alltables',   // Publications for sql.subscribe
   slot                 : null,          // A permanent replication slot for sql.subscribe
-  onread               : true,          // Read into one shared buffer per connection (Node.js, Bun, Deno)
+  onread               : true,          // Read into one shared buffer per connection (Node.js, Bun, Deno 2.8 and later)
   unref_sockets        : false          // Idle connections don't keep the process alive
 })
 ```
@@ -1482,7 +1482,7 @@ await sql`insert into items ${ sql({ embedding: sql.typed.vector([1, 2, 3]) }) }
 
 ### Custom socket
 
-Easily do in-process ssh tunneling to your database by providing a custom socket for Postgres.js to use. The function (optionally async) is called with the options and the host and port to connect to, and must return a socket-like duplex stream. If the socket has done TLS itself, set `negotiated: true` on it so Postgres.js does not ask the server for TLS again.
+Easily do in-process ssh tunneling to your database by providing a custom socket for Postgres.js to use. The function (optionally async) is called with the options and the host and port to connect to, and must return a socket-like duplex stream. If the socket has done TLS itself, set `negotiated: true` on it so Postgres.js does not ask the server for TLS again. If it goes through Cloudflare Hyperdrive from outside a Worker, set `serial: true` on it, so that a query is not sent together with the rest of one that waited for its parameter types, which Hyperdrive never answers.
 
 Here's a sample using [ssh2](https://github.com/mscdex/ssh2)
 
