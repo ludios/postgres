@@ -966,7 +966,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 			setTimeout(() => {
 				c.retiring = why;
 				if (c.inflight === 0 && !c.lease) {
-					void c.close(why);
+					void close_connection(c, why);
 				}
 			}, life * 1000),
 		);
@@ -1201,7 +1201,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 					c.status === "E" ? "a failed transaction (status E)" : "an open transaction (status T)",
 			},
 		);
-		void c.close("released inside a transaction");
+		void close_connection(c, "released inside a transaction");
 	}
 
 	/**
@@ -1243,6 +1243,18 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 		}
 	}
 
+	/**
+	 * Closes connection `c` (see Connection.close()). With `unref_sockets`, `c`'s socket keeps the
+	 * process alive again until it closes: only idle connections let the process exit, and an
+	 * `await sql.end()` settles before the process exits.
+	 * @param why - why the pool closes `c`, for the log line of the close
+	 * @returns the promise that Connection.close() returns
+	 */
+	function close_connection(c: Pooled, why: string) {
+		hold(c);
+		return c.close(why);
+	}
+
 	function unref<T extends { unref?: () => unknown } | null | undefined>(timer: T): T {
 		if (options.unref_sockets && timer && typeof timer.unref === "function") {
 			timer.unref();
@@ -1272,7 +1284,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 		if (left >= 1) {
 			c.idle_timer = unref(setTimeout(() => idled(c, timeout), left));
 		} else {
-			void c.close("idle for " + timeout + " s");
+			void close_connection(c, "idle for " + timeout + " s");
 		}
 	}
 
@@ -1290,7 +1302,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 			}
 		}
 		if (c.inflight === 0 && !c.lease && (c.retiring || (ending && waiting.length === 0))) {
-			void c.close(c.retiring || "sql.end() called");
+			void close_connection(c, c.retiring || "sql.end() called");
 			return;
 		}
 
@@ -1587,7 +1599,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 		if (waiting.length === 0) {
 			for (const c of connections) {
 				if (c.inflight === 0 && !c.lease) {
-					void c.close("sql.end() called");
+					void close_connection(c, "sql.end() called");
 				}
 			}
 		}
@@ -1663,7 +1675,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 							c.retiring = "sql.close() called";
 							c.retired.push(r);
 						})
-					: c.close("sql.close() called"),
+					: close_connection(c, "sql.close() called"),
 			),
 		);
 	}

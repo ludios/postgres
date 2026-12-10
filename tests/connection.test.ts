@@ -1581,6 +1581,26 @@ test("unref_sockets lets the process exit while connections are idle", async () 
 	expect([unref.out, unref.exited, kept.exited]).toEqual(["done", true, false]);
 }, 20_000);
 
+test("unref_sockets lets `await sql.end()` and `await sql.close()` settle", async () => {
+	const script = (method: "end" | "close") =>
+		[
+			"const postgres = (await import(" +
+				JSON.stringify(new URL("../src/index.ts", import.meta.url).href) +
+				")).default",
+			"const sql = postgres(" + JSON.stringify({ ...options, unref_sockets: true }) + ")",
+			"await sql`select 1`",
+			`await sql.${method}()`,
+			'console.log("done")',
+		].join("\n");
+	const [ended, closed] = await Promise.all([exits(script("end")), exits(script("close"))]);
+	expect([ended.out, ended.exited, closed.out, closed.exited]).toEqual([
+		"done",
+		true,
+		"done",
+		true,
+	]);
+}, 20_000);
+
 test("unref_sockets lets the process exit after a connection waited for the types to load", async () => {
 	// min: 2 opens a second connection while the first one loads the types: both `open`s come
 	// before the `lease`, which the pool grants only once the types are loaded. If the second
