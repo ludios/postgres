@@ -429,6 +429,7 @@ declare namespace postgres {
 		code:
 			| "57014"
 			| "NOT_TAGGED_CALL"
+			| "MIXED_FRAGMENTS"
 			| "UNDEFINED_VALUE"
 			| "MAX_PARAMETERS_EXCEEDED"
 			| "ARRAY_REMOVED"

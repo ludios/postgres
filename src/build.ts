@@ -117,7 +117,8 @@ function stringify(q: Query, o: Context) {
 }
 
 function part(before: string, x: unknown, o: Context, after = "") {
-	if (x instanceof Builder || x instanceof Identifier || is_fragment(x) || is_fragments(x)) {
+	const fragments = is_fragments(x);
+	if (x instanceof Builder || x instanceof Identifier || is_fragment(x) || fragments) {
 		o.dynamic = true;
 	}
 
@@ -131,8 +132,8 @@ function part(before: string, x: unknown, o: Context, after = "") {
 					? fragment(x, o)
 					: x instanceof Identifier
 						? x.value
-						: is_fragments(x)
-							? x.reduce((acc, f) => acc + " " + fragment(f, o), "")
+						: fragments
+							? fragments_text(x as Query[], o)
 							: value(x, o);
 }
 
@@ -162,11 +163,37 @@ function is_fragment(x: unknown): x is Query {
 }
 
 /**
- * @returns whether `x` is an array of fragments, each of which goes into the query as SQL text. An
- * array with any other item is a value, so that no item can put text of its own into the query.
+ * @param x - a value in a query
+ * @returns whether `x` is an array of fragments: an array with an item at each index, each of which
+ *          is a fragment
+ * @throws MIXED_FRAGMENTS for an array with a fragment and an item that is not one (or a hole)
  */
-function is_fragments(x: unknown): x is Query[] {
-	return Array.isArray(x) && x.length > 0 && x.every(is_fragment);
+function is_fragments(x: unknown) {
+	if (!Array.isArray(x)) {
+		return false;
+	}
+	let fragments = 0;
+	for (let i = 0; i < x.length; i++) {
+		if (is_fragment(x[i])) {
+			fragments++;
+		}
+	}
+	if (fragments > 0 && fragments < x.length) {
+		throw Errors.generic(
+			"MIXED_FRAGMENTS",
+			"An array with a fragment has an item that is not a fragment",
+		);
+	}
+	return fragments > 0;
+}
+
+/** @returns the text of each of `fragments`, after a space */
+function fragments_text(fragments: Query[], o: Context) {
+	let text = "";
+	for (let i = 0; i < fragments.length; i++) {
+		text += " " + fragment(fragments[i], o);
+	}
+	return text;
 }
 
 function fragment(q: Query, o: Context) {

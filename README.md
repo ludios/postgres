@@ -1754,6 +1754,11 @@ When using SASL authentication the server responds with a signature at the end o
 
 Making queries has to be done using the sql function as a [tagged template](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Template_literals#Tagged_templates). This is to ensure parameters are serialized and passed to Postgres as query parameters with correct types and to avoid SQL injection.
 
+##### MIXED_FRAGMENTS
+> An array with a fragment has an item that is not a fragment
+
+An array in a query is either an array of fragments, each of which goes into the query as SQL, or a value. An array with both a fragment and anything else, such as ``[sql`a = 1`, cond && sql`and b = 2`]`` when `cond` is false, is neither. Leave the other items out, or join the fragments with ``sql`and`.join([...])``, which skips `false`, `null` and `undefined`.
+
 ##### AUTH_TYPE_NOT_IMPLEMENTED
 > Authentication type X is not supported
 

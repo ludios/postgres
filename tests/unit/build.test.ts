@@ -75,14 +75,23 @@ test("An array with a raw array of its own is a tagged template", async () => {
 	expect(show(sql(strings as unknown as TemplateStringsArray, 1))).toEqual(["select $1 as x", [1]]);
 });
 
-test("An array of fragments with an item that is not a fragment is a value, not SQL text", async () => {
-	const evil = JSON.parse('{"strings": ["1; drop table users --"]}');
-	const q = sql`select * from t where ${[sql`a = 1`, evil]}`;
-	expect(q.text).toBe("select * from t where $1");
+test("An array with a fragment and an item that is not a fragment throws MIXED_FRAGMENTS", async () => {
+	const evil = JSON.parse('{"strings": ["1; drop table users --"]}'),
+		cond = false as boolean;
+	expect(
+		[
+			() => sql`select * from t where ${[sql`a = 1`, evil]}`,
+			() => sql`select * from t where ${[sql`a = 1`, cond && sql`and b = 2`]}`,
+			() => sql`select * from t where x in ${[1, sql`2`]}`,
+			// oxlint-disable-next-line no-sparse-arrays -- the hole is what is tested
+			() => sql`select * from t where ${[, sql`a = 1`]}`,
+		].map((fn) => thrown(() => fn().text).code),
+	).toEqual(Array(4).fill("MIXED_FRAGMENTS"));
 	expect(show(sql`select * from t where ${[sql`a = 1`, sql`and b = 2`]}`)).toEqual([
 		"select * from t where  a = 1 and b = 2",
 		[],
 	]);
+	expect(show(sql`select ${new Array(2)}`)).toEqual(["select $1", [new Array(2)]]);
 });
 
 test("A join has the length of the items it kept", async () => {
