@@ -2,7 +2,7 @@
 
 ## ludios/postgres
 
-This is [ludios/postgres](https://github.com/ludios/postgres), a fork of [porsager/postgres](https://github.com/porsager/postgres). It branched from upstream's `master` of 1 November 2026, three days after upstream released 4.0.0. `npm install postgres` installs upstream, not this fork.
+This is [ludios/postgres](https://github.com/ludios/postgres), a fork of [porsager/postgres](https://github.com/porsager/postgres). It branched from upstream's `master` of 1 November 2026, three days after upstream released 4.0.0.
 
 The two lists below compare this fork with upstream 4.1.1. They have the differences that we know of and that matter; they are not complete.
 
