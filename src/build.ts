@@ -373,16 +373,29 @@ function values_builder(first: Columns[], picked: string[], o: Context) {
 		.join(",");
 }
 
-function values_list(first: unknown, rest: unknown[], o: Context) {
-	const rows =
-			Array.isArray(first) &&
-			first.length > 0 &&
-			first[0] !== null &&
-			typeof first[0] === "object" &&
-			!is_fragment(first[0]),
-		picked = columns(rows ? first[0] : first, rest);
+/**
+ * @returns whether `x` is a row of a helper, whose fields are its values: an object that is neither
+ * a fragment nor one value (a Date, bytes, or a value from `sql.typed()` or `sql.json()`)
+ */
+function is_row(x: unknown): x is Columns {
+	return (
+		x !== null &&
+		typeof x === "object" &&
+		!is_fragment(x) &&
+		!(x instanceof Date || x instanceof Uint8Array || x instanceof Parameter)
+	);
+}
 
-	return values_builder((rows ? first : [first]) as Columns[], picked, o);
+/**
+ * @param first - an array of rows, or one row (an array of values, or an object), or one value
+ * @returns the parenthesized values of each row, separated by commas
+ */
+function values_list(first: unknown, rest: unknown[], o: Context) {
+	const rows = Array.isArray(first) && first.length > 0 && is_row(first[0]),
+		row = rows ? first[0] : Array.isArray(first) || is_row(first) ? first : [first],
+		picked = columns(row, rest);
+
+	return values_builder((rows ? first : [row]) as Columns[], picked, o);
 }
 
 function update(first: unknown, rest: unknown[], o: Context) {

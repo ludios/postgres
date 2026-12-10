@@ -1,6 +1,9 @@
 /** Each case: its name, a function that makes a query with `sql`, and the query's text and parameters */
 type Case = [name: string, query: (sql: any) => any, text: string, parameters: any[]];
 
+const d1 = new Date("2026-01-02T03:04:05Z"),
+	d2 = new Date("2026-06-07T08:09:10Z");
+
 const cases: Case[] = [
 	["Parameters are numbered", (sql) => sql`select ${1}, ${"a"}`, "select $1, $2", [1, "a"]],
 	["No parameters", (sql) => sql`select 1`, "select 1", []],
@@ -79,6 +82,43 @@ const cases: Case[] = [
 			])}`,
 		"select 1 where (x, y) in ($1,$2),($3,$4)",
 		[1, 2, 3, 4],
+	],
+	[
+		"In list of Dates, which are values and not rows (#1326)",
+		(sql) => sql`select 1 where x in ${sql([d1, d2])}`,
+		"select 1 where x in ($1,$2)",
+		[d1, d2],
+	],
+	[
+		"In list of one Date",
+		(sql) => sql`select 1 where x in ${sql([d1])}`,
+		"select 1 where x in ($1)",
+		[d1],
+	],
+	[
+		"In list of a Buffer",
+		(sql) => sql`select 1 where x in ${sql([Buffer.from("ab")])}`,
+		"select 1 where x in ($1)",
+		[Buffer.from("ab")],
+	],
+	[
+		"In list of typed values",
+		(sql) => sql`select 1 where x in ${sql([sql.typed(5, 23), sql.json({ a: 1 })])}`,
+		"select 1 where x in ($1,$2)",
+		[5, { a: 1 }],
+	],
+	["In a Date", (sql) => sql`select 1 where x in ${sql(d1)}`, "select 1 where x in ($1)", [d1]],
+	[
+		"In a typed value",
+		(sql) => sql`select 1 where x in ${sql(sql.typed(5, 23))}`,
+		"select 1 where x in ($1)",
+		[5],
+	],
+	[
+		"Values of one Date",
+		(sql) => sql`select * from (values ${sql([d1])}) v`,
+		"select * from (values ($1)) v",
+		[d1],
 	],
 	[
 		"Values rows",
