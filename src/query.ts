@@ -236,6 +236,7 @@ export class Query extends Promise<any> {
 
 	/**
 	 * Cancels this Query (see `cancel()`) when `signal` aborts, or right away if it has aborted.
+	 * A signal given before is let go.
 	 *
 	 * @param signal An AbortSignal; if null or undefined, this does nothing.
 	 * @returns This Query.
@@ -243,6 +244,9 @@ export class Query extends Promise<any> {
 	signal(signal: AbortSignal | null | undefined) {
 		if (!signal || this.settled) {
 			return this;
+		}
+		if (this.aborts) {
+			this.aborts();
 		}
 
 		// Returns nothing, because Node's EventTarget rethrows the rejection of a promise that a

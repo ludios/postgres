@@ -1840,6 +1840,20 @@ test("An AbortSignal removes a waiting query and cancels a running one", async (
 	]);
 });
 
+test("A second AbortSignal replaces the first (#1342)", async () => {
+	const first = new AbortController(),
+		second = new AbortController();
+	const q = sql`select pg_sleep(0.2), 1 as x`.signal(first.signal).signal(second.signal);
+	await delay(50);
+	first.abort();
+	expect(
+		await q.then(
+			(rows) => rows.length,
+			(e) => e.code,
+		),
+	).toBe(1);
+});
+
 test("A parameter the server reports after startup reaches onparameter and sql.parameters", async () => {
 	const seen: string[] = [];
 	await using sql = postgres({
