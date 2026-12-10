@@ -1,7 +1,7 @@
 import { EventEmitter } from "events";
 import tls from "tls";
 import { expect, test, vi } from "vitest";
-import { Socket, secured } from "../../src/socket.ts";
+import { Socket, secured, reads_onread } from "../../src/socket.ts";
 import type { RawSocket } from "../../src/socket.ts";
 import type { Options } from "../../src/index.ts";
 import { port_of } from "../helpers.ts";
@@ -42,6 +42,21 @@ test("An upgrade to TLS checks the certificate against an IP host, not localhost
 	} finally {
 		connect.mockRestore();
 	}
+});
+
+test("onread is used on Node.js, Bun and Deno from 2.8 (#1346)", async () => {
+	expect(
+		[
+			"",
+			"Node.js/22",
+			"Bun/1.3.0",
+			"Deno/2.1.4",
+			"Deno/2.7.9",
+			"Deno/2.8.0",
+			"Deno/3.0.0",
+			"Cloudflare-Workers",
+		].map(reads_onread),
+	).toEqual([true, true, true, false, false, true, true, false]);
 });
 
 test("Socket takes the user socket", async () => {

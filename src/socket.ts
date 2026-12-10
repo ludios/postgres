@@ -2,11 +2,26 @@ import net from "net";
 import tls from "tls";
 import type { Options } from "./index.ts";
 
+/**
+ * @param agent - the runtime's `navigator.userAgent`, or "" if it has none (Node.js before 21)
+ * @returns whether the runtime's net.connect reads into the buffer of an `onread` option. Deno
+ *          implements it from 2.8; before, a connection with it throws `Not implemented:
+ *          LibuvStreamWrap.prototype.useUserBuffer`.
+ */
+export function reads_onread(agent: string) {
+	const deno = /^Deno\/(\d+)\.(\d+)/.exec(agent);
+	return (
+		!agent ||
+		agent.startsWith("Node.js") ||
+		agent.startsWith("Bun") ||
+		(deno !== null && +deno[1] * 1000 + +deno[2] >= 2008)
+	);
+}
+
 const noop = (..._: any[]) => {},
 	agent = (globalThis.navigator && globalThis.navigator.userAgent) || "",
 	workers = agent.startsWith("Cloudflare-Workers"),
-	onread_safe =
-		!agent || agent.startsWith("Node.js") || agent.startsWith("Bun") || agent.startsWith("Deno"),
+	onread_safe = reads_onread(agent),
 	node = !agent || agent.startsWith("Node.js"),
 	contexts = new WeakMap<
 		object,
