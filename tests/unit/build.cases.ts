@@ -387,6 +387,12 @@ const cases: Case[] = [
 		[1],
 	],
 	[
+		"Insert after a quoted schema, a quoted table and an alias",
+		(sql) => sql`insert into ${sql("s.t")} as x ${sql({ a: 1 })}`,
+		'insert into "s"."t" as x ("a")values($1)',
+		[1],
+	],
+	[
 		"Insert after two quoted parts and an unquoted one",
 		(sql) => sql`insert into "s"."t".u ${sql({ a: 1 })}`,
 		'insert into "s"."t".u ("a")values($1)',

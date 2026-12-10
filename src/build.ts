@@ -348,9 +348,11 @@ function context(sql: string): Kind | null {
 			if (sql[i] === ".") {
 				i--;
 			} else if (depth === 0 && c === '"') {
-				const quoted = sql.slice(i + 1, end + 1);
-				// A quoted schema and the name after its dot, as in "s".t, are one word
-				if (sql[end + 1] === "." && words.length > 0) {
+				const quoted = sql.slice(i + 1, end + 1),
+					last = words.length > 0 ? words[words.length - 1] : "";
+				// A quoted schema and the unquoted name after its dot, as in "s".t (read as ".t"), are one
+				// word; a quoted name after the dot was skipped, as above
+				if (sql[end + 1] === "." && last.startsWith(".")) {
 					words[words.length - 1] = quoted + words[words.length - 1];
 				} else {
 					words.push(quoted);
