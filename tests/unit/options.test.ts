@@ -106,6 +106,33 @@ test("A port option applies to every host", async () => {
 	]);
 });
 
+test("user, password and dbname in the query of a url, as libpq reads them (#1389)", async () => {
+	const url = "postgres:///?host=/tmp&user=u&password=p%40ss&dbname=db";
+	expect(parsed(url)).toEqual([["/tmp"], [5432], "u", "p@ss", "db", "/tmp/.s.PGSQL.5432"]);
+	expect(Object.keys(postgres(url, { max: 1 }).options.connection)).toEqual(["application_name"]);
+});
+
+test("user, password and dbname in the query override the rest of a url", async () => {
+	expect(parsed("postgres://a:p@h/one?user=b&password=q&dbname=two")).toEqual([
+		["h"],
+		[5432],
+		"b",
+		"q",
+		"two",
+		null,
+	]);
+});
+
+test("Options override user, password and dbname in the query of a url", async () => {
+	expect(
+		parsed("postgres://h?user=u&password=p&dbname=d", {
+			user: "o",
+			password: "op",
+			database: "odb",
+		}),
+	).toEqual([["h"], [5432], "o", "op", "odb", null]);
+});
+
 test("disable and false in the query of a url turn an option off", async () => {
 	const x = postgres("postgres://u@h/db?prepare=false&ssl=disable&fetch_types=false", {
 		max: 1,

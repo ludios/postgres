@@ -1105,6 +1105,9 @@ const option_rules: Record<string, Rule> = {
 const client_parameters = new Set([
 	"host",
 	"port",
+	"user",
+	"password",
+	"dbname",
 	...Object.entries(option_rules).flatMap(([k, rule]) =>
 		rule.parameter ? [k, rule.parameter] : [k],
 	),
@@ -1204,7 +1207,13 @@ function parse_options(a?: string | Record<string, any>, b?: Record<string, any>
 		targets = hosts(o, query, url, env),
 		port = o.port || query.port || env.PGPORT || 5432,
 		user =
-			o.user || o.username || url.url.username || env.PGUSERNAME || env.PGUSER || os_username();
+			o.user ||
+			o.username ||
+			query.user ||
+			url.url.username ||
+			env.PGUSERNAME ||
+			env.PGUSER ||
+			os_username();
 
 	// v3 read ssl from PGSSL, which only postgres.js read. If it were ignored without a word now, a
 	// pool that it gave TLS would connect without TLS.
@@ -1242,11 +1251,12 @@ function parse_options(a?: string | Record<string, any>, b?: Record<string, any>
 		database:
 			o.database ||
 			o.db ||
+			query.dbname ||
 			(url.url.pathname || "").slice(1) ||
 			env.PGDATABASE ||
 			(typeof user === "function" ? null : user),
 		user: user,
-		pass: o.pass || o.password || url.url.password || env.PGPASSWORD || "",
+		pass: o.pass || o.password || query.password || url.url.password || env.PGPASSWORD || "",
 		...Object.fromEntries(
 			Object.entries(option_rules).map(([k, rule]) => [k, read_option(k, rule, o, query, env)]),
 		),
