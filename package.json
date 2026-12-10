@@ -36,7 +36,8 @@
   },
   "files": [
     "/dist/*.js",
-    "/types/index.d.ts"
+    "/types/index.d.ts",
+    "/UNLICENSE"
   ],
   "author": "Rasmus Porsager <rasmus@porsager.com> (https://www.porsager.com)",
   "funding": {
