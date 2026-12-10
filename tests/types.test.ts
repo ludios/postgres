@@ -332,10 +332,12 @@ test("A number for a timestamptz, timestamp or date parameter is milliseconds si
 		await is(sql`select ${n}::timestamp = '2026-11-13 11:28:43.252'::timestamp as x`),
 		await is(sql`select ${n} = '2026-11-13'::date as x`),
 		await is(inferring`select ${n} = '2026-11-13T11:28:43.252Z'::timestamptz as x`),
-		// A number that a Date can't hold goes to the server as written
+		// A time that a Date can't hold goes to the server as written
 		await is(sql`select ${NaN}::timestamptz as x`),
 		await is(sql`select ${9e15}::timestamptz as x`),
-	]).toEqual([true, true, true, true, true, "22007", "22008"]);
+		await is(sql`select ${new Date(NaN)}::timestamptz as x`),
+		await is(inferring`select ${new Date(NaN)} as x`),
+	]).toEqual([true, true, true, true, true, "22007", "22008", "22007", "22007"]);
 });
 
 test("bytea in the escape format is read too (#1382)", async () => {

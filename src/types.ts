@@ -334,16 +334,10 @@ const shaped_types = {
 		...types.boolean,
 		serialize: shaped((x) => typeof x === "boolean", types.boolean.serialize),
 	},
-	// A number is the milliseconds since the epoch, as v3 wrote it, if a Date can hold it; any other
-	// (NaN, say) goes to the server as written, which refuses it
+	// A number is the milliseconds since the epoch, as v3 wrote it
 	date: {
 		...types.date,
-		serialize: shaped(
-			(x) =>
-				x instanceof Date ||
-				(typeof x === "number" && (Math.abs(x) <= 8.64e15 || x === Infinity || x === -Infinity)),
-			types.date.serialize,
-		),
+		serialize: shaped((x) => x instanceof Date || typeof x === "number", types.date.serialize),
 	},
 	bytea: {
 		...types.bytea,
@@ -681,12 +675,20 @@ export function serialize_array(
 	);
 }
 
+/**
+ * @param x - a Date, or the milliseconds since 1970
+ * @returns `x` as a timestamptz; a time that a Date can't hold (an invalid Date, NaN, or a number
+ *          beyond 8.64e15) as written, which the server refuses with its own error
+ */
 function serialize_date(x: Date | number) {
-	return x === Infinity
-		? "infinity"
-		: x === -Infinity
-			? "-infinity"
-			: (x instanceof Date ? x : new Date(x)).toISOString();
+	if (x === Infinity) {
+		return "infinity";
+	}
+	if (x === -Infinity) {
+		return "-infinity";
+	}
+	const date = x instanceof Date ? x : new Date(x);
+	return Number.isNaN(date.getTime()) ? String(x) : date.toISOString();
 }
 
 const timestamp =
