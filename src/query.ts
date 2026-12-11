@@ -77,7 +77,10 @@ export class Query extends Promise<any> {
 	declare for_each_fn: (row: any, result: any) => unknown;
 	/** `true` for `.raw()`, `"values"` for `.values()`. */
 	declare is_raw: boolean | "values";
-	/** Whether the query must have its connection to itself: its statement opens a transaction block */
+	/**
+	 * Whether the query must have its connection to itself: its statement opens a transaction block,
+	 * or it may be canceled (see lonely() in pool.ts)
+	 */
 	declare alone: boolean | undefined;
 	/** Called once the query has been written on its lease's connection; the lease's send() sets it */
 	declare onwrite: (() => void) | undefined;
@@ -242,7 +245,9 @@ export class Query extends Promise<any> {
 
 	/**
 	 * Cancels this Query (see `cancel()`) when `signal` aborts, or right away if it has aborted.
-	 * A signal given before is let go.
+	 * A signal given before is let go. Given before the pool places the query, a signal makes the
+	 * query run alone on its connection, unless the scheduler measured its statement as quick (see
+	 * lonely() in pool.ts).
 	 *
 	 * @param signal An AbortSignal; if null or undefined, this does nothing.
 	 * @returns This Query.

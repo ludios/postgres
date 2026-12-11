@@ -292,10 +292,10 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 
 		if (q.options.simple && !built.values.length) {
 			const known = free || options.scheduler ? statements.known(built.text) : null;
-			q.alone = !!known && free && alone(known);
 			if (options.scheduler) {
 				q.cost = known;
 			}
+			q.alone = (!!known && free && alone(known)) || lonely(q);
 			place(
 				{
 					kind: "query",
@@ -317,11 +317,12 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 		}
 
 		const statement = statements.get(built, options.prepare && q.options.prepare !== false);
-		q.alone = free && alone(statement.live ? statement : statements.known(built.text));
 		q.wire = { statement, built };
 		if (options.scheduler) {
 			q.cost = statement.cost;
 		}
+		q.alone =
+			(free && alone(statement.live ? statement : statements.known(built.text))) || lonely(q);
 		place(
 			{
 				kind: "query",
@@ -1785,6 +1786,19 @@ const limit = 2000;
 
 function alone(x: Known | Statement) {
 	return x.alone === undefined ? (x.alone = opens(x.text)) : x.alone;
+}
+
+/**
+ * A cancel request for a query with another written behind it isn't sent, since the request could
+ * cancel that one instead (see stop() in connection.ts). So a query that may be canceled runs alone:
+ * the pool gives it a connection with nothing in flight, and nothing is written behind it.
+ *
+ * @param q - a query whose `cost` is set, if the scheduler is on
+ * @returns whether `q` has a signal (see Query.signal()), unless the scheduler has measured its
+ *   statement under `slow` milliseconds, since canceling a quick statement gains nothing
+ */
+function lonely(q: Query) {
+	return q.aborts !== null && !(q.cost && q.cost.est !== undefined && q.cost.est < slow);
 }
 
 function opens(text: string) {

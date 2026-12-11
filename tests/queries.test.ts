@@ -423,6 +423,45 @@ test("A query canceled by its own debug callback fails with 57014 without being 
 	expect([code, performance.now() - started < 1000, x]).toEqual(["57014", true, 2]);
 });
 
+test("A query given .signal() runs alone, so that its signal can cancel it while other queries wait", async () => {
+	await using sql = postgres({ ...options, max: 1, idle_timeout: null });
+	await sql`select 1`;
+	const before = sql`select pg_sleep(0.1), 1 as x`.execute(),
+		sleeping = sql`select pg_sleep(5)`.signal(AbortSignal.timeout(300)).execute(),
+		after = sql`select 2 as x`.execute(),
+		started = performance.now(),
+		code = await sleeping.catch((e) => e.code),
+		ms = performance.now() - started;
+	expect([code, ms < 2000, (await before)[0].x, (await after)[0].x]).toEqual(["57014", true, 1, 2]);
+});
+
+test("A query given .signal() in a transaction runs alone, so that its signal can cancel it", async () => {
+	await using sql = postgres({ ...options, max: 1, idle_timeout: null });
+	const started = performance.now(),
+		code = await sql
+			.begin(async (tx) => {
+				const sleeping = tx`select pg_sleep(5)`.signal(AbortSignal.timeout(300)).execute(),
+					after = tx`select 1`.execute();
+				after.catch(() => {});
+				await sleeping;
+			})
+			.catch((e) => e.code);
+	expect([code, performance.now() - started < 2000]).toEqual(["57014", true]);
+});
+
+test("A query given .signal() is pipelined if the scheduler measured its statement as quick", async () => {
+	await using sql = postgres({ ...options, max: 2 });
+	await sql`select 1 as quick`;
+	await sql`select 1 as quick`;
+	const signal = new AbortController().signal,
+		quick = sql`select 1 as quick`.signal(signal),
+		unknown = sql`select 1 as unknown`.signal(signal),
+		plain = sql`select 1 as plain`;
+	await Promise.all([quick, unknown, plain]);
+	// `alone` is internal: whether the query had its connection to itself
+	expect([quick, unknown, plain].map((q) => (q as any).alone)).toEqual([false, true, false]);
+});
+
 test("A cancel that reaches the server after its query has finished does not cancel the next query", async () => {
 	// Without an idle timeout, the next query has to run on the same connection
 	await using sql = postgres({ ...options, max: 1, idle_timeout: null });
