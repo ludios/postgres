@@ -1,7 +1,15 @@
 import { expect, test } from "vitest";
 import type { ISql, TransactionSql, Row } from "../types/index.js";
 import type { Failure } from "../src/errors.ts";
-import { postgres, sql, options, delay, terminate, proxy_to_server } from "./setup.ts";
+import {
+	postgres,
+	sql,
+	options,
+	delay,
+	terminate,
+	proxy_to_server,
+	until_sleeping,
+} from "./setup.ts";
 
 test("forEach", async () => {
 	let result;
@@ -520,6 +528,32 @@ test("Aborting a cursor in a transaction stops it with 57014, which rejects the 
 		.begin(async (tx) => (inside = await aborted(tx, "signal")))
 		.catch((e) => e.code);
 	expect([inside, outcome]).toEqual([["57014", 1], "57014"]);
+});
+
+test("A cursor in a transaction canceled with a query written behind it stops at its next batch", async () => {
+	await using sql = postgres({ ...options, max: 1 });
+	let calls = 0,
+		inside;
+	const outcome = await sql
+		.begin(async (tx) => {
+			const [{ pid }] = await tx`select pg_backend_pid() as pid`,
+				query = tx`select x, pg_sleep(0.05) from generate_series(1, 10) as x`,
+				cursor = query
+					.cursor(2, () => {
+						calls++;
+					})
+					.then(
+						() => "resolved",
+						(e) => e.code,
+					),
+				behind = tx`select 1 as x`.execute();
+			await until_sleeping(pid);
+			// A cancel request could cancel `behind`
+			const cancelled = await query.cancel();
+			inside = [cancelled, await cursor, (await behind)[0].x];
+		})
+		.catch((e) => e.code);
+	expect([inside, calls, outcome]).toEqual([[undefined, "57014", 1], 1, "57014"]);
 });
 
 test("Aborting a cursor used as an async iterator stops it with 57014", async () => {

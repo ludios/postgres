@@ -228,10 +228,11 @@ export class Query extends Promise<any> {
 	 *   no request is needed, as for a query not sent yet; or, for a query sent behind another,
 	 *   when the connection closes before then, which fails the query anyway. It rejects if the
 	 *   cancel request cannot be sent (say, because the network is down), and with CANCEL_NOT_SENT,
-	 *   sending no request, if another query was already sent after this one on its connection,
-	 *   since the request could cancel that query instead. A cancel request is only a best effort,
-	 *   so leaving the rejection unhandled does not crash the process; the query then runs until it
-	 *   finishes on its own.
+	 *   without sending a request, if another query was already sent after this one on its
+	 *   connection, since the request could cancel that query instead (a cursor in a transaction
+	 *   then stops at its next batch, and the promise resolves). A cancel request is only a best
+	 *   effort, so leaving the rejection unhandled does not crash the process; the query then runs
+	 *   until it finishes on its own.
 	 */
 	cancel() {
 		const cancelled = this.handler.cancel ? this.handler.cancel(this) : Promise.resolve();

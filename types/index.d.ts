@@ -630,11 +630,13 @@ declare namespace postgres {
 
 		/** Sends it now instead of when awaited */
 		execute(): this;
-		/** Cancels it, sent or not. The promise resolves once the server has handled the cancel request; at once if no request is needed, as for a query not sent yet; or, for a query sent behind another, when the connection closes before then, which fails the query anyway. It rejects if the cancel request cannot be sent, and with CANCEL_NOT_SENT, sending no request, if another query was already sent after this one on its connection, since the request could cancel that query instead; the query then runs until it finishes on its own. Leaving the rejection unhandled does not crash the process. */
+		/** Cancels it, sent or not. The promise resolves once the server has handled the cancel request; at once if no request is needed, as for a query not sent yet; or, for a query sent behind another, when the connection closes before then, which fails the query anyway. It rejects if the cancel request cannot be sent, and with CANCEL_NOT_SENT, without sending a request, if another query was already sent after this one on its connection, since the request could cancel that query instead; the query then runs until it finishes on its own (but a cursor in a transaction stops at its next batch, and the promise resolves). Leaving the rejection unhandled does not crash the process. */
 		cancel(): Promise<void>;
 		/**
 		 * Cancels it when the signal aborts, ignoring a cancel request that cannot be sent:
-		 * `.signal(AbortSignal.timeout(5000))`. A second call replaces the first signal; to cancel
+		 * `.signal(AbortSignal.timeout(5000))`. A running query that has another query sent after it
+		 * on its connection doesn't get a cancel request (see `cancel()`); for a time limit that
+		 * always holds, use `statement_timeout`. A second call replaces the first signal; to cancel
 		 * on either of two, pass `AbortSignal.any([a, b])`.
 		 */
 		signal(signal: AbortSignal | null | undefined): this;

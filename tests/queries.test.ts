@@ -286,10 +286,10 @@ test("Parameter failing to serialize in a pipelined cursor rejects only that que
 	expect([...results, after]).toEqual([1, "Error", 3, 4]);
 });
 
-test("A query pipelined between others gets no cancel request, which could cancel the next query", async () => {
+test("A query pipelined between others doesn't get a cancel request, which could cancel the next query", async () => {
 	await using sql = postgres({ ...options, max: 1, idle_timeout: null });
 	const [{ pid }] = await sql`select pg_backend_pid() as pid`,
-		head = sql`select pg_sleep(0.05)`.execute(),
+		head = sql`select pg_sleep(0.2)`.execute(),
 		fast = sql`select 1 as x`.execute(),
 		next = sql`select pg_sleep(0.2), 2 as x`.execute();
 	await until_sleeping(pid);
@@ -303,7 +303,7 @@ test("A query pipelined between others gets no cancel request, which could cance
 	]);
 });
 
-test("A query with another sent behind it gets no cancel request, which could cancel that one", async () => {
+test("A query with another sent behind it doesn't get a cancel request, which could cancel that one", async () => {
 	await using sql = postgres({ ...options, max: 1, idle_timeout: null });
 	await sql`select 1`;
 	const fast = sql`select 1 as x`.execute(),
@@ -320,7 +320,7 @@ test("A query with another sent behind it gets no cancel request, which could ca
 	]);
 });
 
-test("A cancel made while a query is being written sends no request that could cancel that query", async () => {
+test("A cancel made while a query is being written doesn't send a request that could cancel that query", async () => {
 	const cancels: Promise<unknown>[] = [];
 	let cancel_fast: (() => Promise<unknown>) | null = null;
 	await using sql = postgres({
