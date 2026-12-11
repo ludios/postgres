@@ -755,13 +755,21 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		}
 	}
 
+	/**
+	 * Teaches the scheduler how long exchange `x`, the head of `sent` until its ReadyForQuery, took.
+	 * A run that failed, say because it was canceled, says little about how long the statement
+	 * takes, and a short estimate would let lonely() in pool.ts pipeline the statement's next query
+	 * that has a signal; so it doesn't change the statement's estimate.
+	 */
 	function timed(x: Exchange) {
 		const t = timers.now();
 
 		if (x.cost !== undefined && x.query && x.query.cost) {
 			const sample = t - head_since,
 				c = x.query.cost;
-			c.est = c.est === undefined || sample > c.est ? sample : c.est + (sample - c.est) * 0.1;
+			if (!x.error && !x.own) {
+				c.est = c.est === undefined || sample > c.est ? sample : c.est + (sample - c.est) * 0.1;
+			}
 			if (events.ontimed) {
 				events.ontimed(sample, t);
 			}

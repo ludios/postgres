@@ -461,6 +461,14 @@ test("A query given .signal() doesn't hold back the queries after it while anoth
 	await Promise.all(busy);
 });
 
+test("A canceled run doesn't teach the scheduler that its statement is quick", async () => {
+	await using sql = postgres({ ...options, max: 2 });
+	const query = sql`select pg_sleep(5) as canceled`.signal(AbortSignal.timeout(100));
+	const code = await query.catch((e) => e.code);
+	// `cost` is internal: the scheduler's estimate of the statement
+	expect([code, (query as any).cost.est]).toEqual(["57014", undefined]);
+});
+
 test("A signal given to a query that waits for a connection makes it run alone", async () => {
 	await using sql = postgres({ ...options, max: 1, idle_timeout: null });
 	const reserved = await sql.reserve(),
