@@ -402,6 +402,27 @@ test("A debug callback that releases a reserved connection doesn't swap the answ
 	expect([x, y]).toEqual([11, 22]);
 });
 
+test("A query canceled by its own debug callback fails with 57014 without being sent", async () => {
+	let cancel_self: (() => Promise<unknown>) | null = null;
+	await using sql = postgres({
+		...options,
+		max: 1,
+		idle_timeout: null,
+		debug: (_connection, text) => {
+			if (cancel_self !== null && text.includes("pg_sleep")) {
+				void cancel_self();
+			}
+		},
+	});
+	await sql`select 1`;
+	const query = sql`select pg_sleep(3), 1 as x`.execute(),
+		started = performance.now();
+	cancel_self = () => query.cancel();
+	const code = await query.catch((e) => e.code),
+		[{ x }] = await sql`select 2 as x`;
+	expect([code, performance.now() - started < 1000, x]).toEqual(["57014", true, 2]);
+});
+
 test("A cancel that reaches the server after its query has finished does not cancel the next query", async () => {
 	// Without an idle timeout, the next query has to run on the same connection
 	await using sql = postgres({ ...options, max: 1, idle_timeout: null });

@@ -349,6 +349,8 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		// custom type's serializer) that may cancel a query; null otherwise. See nothing_behind() and
 		// release().
 		writing: Exchange | null = null,
+		// Whether that user code canceled the query of `writing`, whose messages write() then drops
+		withdrawn = false,
 		drained: (() => void) | null = null,
 		status = ready.status,
 		flushing = false,
@@ -562,6 +564,13 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			result = skip;
 		} finally {
 			writing = null;
+		}
+		if (withdrawn) {
+			withdrawn = false;
+			if (result !== skip) {
+				x.own = Errors.canceled();
+				result = skip;
+			}
 		}
 		if (result === skip) {
 			out.truncate(mark);
@@ -1171,6 +1180,11 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			(in_flight && in_flight.kind === "query" && in_flight.query === query && in_flight.awaiting)
 		) {
 			query.aborted = Errors.canceled();
+			return Promise.resolve();
+		}
+		// Called from the query's own debug callback or serializer: it fails as canceled, unsent
+		if (writing !== null && writing.query === query) {
+			withdrawn = true;
 			return Promise.resolve();
 		}
 		const i = pending.findIndex((x) => x.query === query);
