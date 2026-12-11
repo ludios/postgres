@@ -286,14 +286,60 @@ test("Parameter failing to serialize in a pipelined cursor rejects only that que
 	expect([...results, after]).toEqual([1, "Error", 3, 4]);
 });
 
-test("Cancel piped query with a query piped behind it", async () => {
+test("A query pipelined between others gets no cancel request, which could cancel the next query", async () => {
+	await using sql = postgres({ ...options, max: 1, idle_timeout: null });
+	const [{ pid }] = await sql`select pg_backend_pid() as pid`,
+		head = sql`select pg_sleep(0.05)`.execute(),
+		fast = sql`select 1 as x`.execute(),
+		next = sql`select pg_sleep(0.2), 2 as x`.execute();
+	await until_sleeping(pid);
+	// Sent once `fast` is the head, a cancel request would come long after the server finished it
+	const cancelled = fast.cancel().catch((e) => e.code);
+	await head;
+	expect([await cancelled, (await fast)[0].x, (await next)[0].x]).toEqual([
+		"CANCEL_NOT_SENT",
+		1,
+		2,
+	]);
+});
+
+test("A query with another sent behind it gets no cancel request, which could cancel that one", async () => {
+	await using sql = postgres({ ...options, max: 1, idle_timeout: null });
 	await sql`select 1`;
-	const last = sql`select pg_sleep(0.5)`.execute();
-	const query = sql`select pg_sleep(2) as dig`;
-	setTimeout(() => query.cancel(), 100);
-	const [error, [{ x }]] = await Promise.all([query.catch((e) => e), sql`select 1 as x`]);
-	await last;
-	expect([error.code, x]).toEqual(["57014", 1]);
+	const fast = sql`select 1 as x`.execute(),
+		next = sql`select pg_sleep(0.2), 2 as x`.execute();
+	// Let the queries go out, then block, so that the server finishes `fast` while its reply stays
+	// unread
+	await new Promise((resolve) => process.nextTick(resolve));
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+	const cancelled = fast.cancel().catch((e) => e.code);
+	expect([await cancelled, (await fast)[0].x, (await next)[0].x]).toEqual([
+		"CANCEL_NOT_SENT",
+		1,
+		2,
+	]);
+});
+
+test("A cancel made while a query is being written sends no request that could cancel that query", async () => {
+	const cancels: Promise<unknown>[] = [];
+	let cancel_fast: (() => Promise<unknown>) | null = null;
+	await using sql = postgres({
+		...options,
+		max: 1,
+		idle_timeout: null,
+		// Called as `next` is written, behind `fast`
+		debug: (_connection, text) => {
+			if (cancel_fast !== null && text.includes("2 as x")) {
+				cancels.push(cancel_fast().catch((e) => e.code));
+			}
+		},
+	});
+	await sql`select 1`;
+	const fast = sql`select 1 as x`.execute(),
+		next = sql`select pg_sleep(0.2), 2 as x`.execute();
+	cancel_fast = () => fast.cancel();
+	const [[{ x }], [{ x: y }]] = await Promise.all([fast, next]);
+	expect([x, y, await Promise.all(cancels)]).toEqual([1, 2, ["CANCEL_NOT_SENT"]]);
 });
 
 test("Cancel returns a promise", async () => {

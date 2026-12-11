@@ -20,7 +20,7 @@ query_timeout and cancel_timeout (cd9c7d0), sql.batch (5d58913), fewer round tri
 
 ## Found on the way (not upstream fixes)
 
-- Canceling a fast query pipelined between others cancels the next query instead, 20 of 20 times: `stop(next)` in src/connection.ts sends the request once the query is the head at the client, after the server has run it. Upstream has it too, except with query_timeout. Needs a design decision.
+- Fixed: canceling a query with another already sent behind it canceled that one instead (20 of 20). `query.cancel()` now sends nothing and rejects with `CANCEL_NOT_SENT` (`nothing_behind()` in src/connection.ts). Open: whether a query given `.signal()` should run alone on its connection (the pool's `exclusive`), so that its cancel can always be sent.
 - Client-only libpq url parameters (`hostaddr`, `passfile`, `service`, `sslcert`, `sslkey`, `sslpassword`, …) go to the server as settings and fail with 42704; `?database=` overrides the startup database while `options.database` says otherwise.
 - `sql.unsafe('… $1 …', [x])` as a fragment drops its parameters (`fragment()` in src/build.ts).
 - `sql.end()` while a connection is in its TLS handshake waits for connect_timeout (`upgrade()` in src/socket.ts unlistens the raw socket).

@@ -434,6 +434,7 @@ declare namespace postgres {
 	interface GenericError extends globalThis.Error {
 		code:
 			| "57014"
+			| "CANCEL_NOT_SENT"
 			| "NOT_TAGGED_CALL"
 			| "MIXED_FRAGMENTS"
 			| "UNDEFINED_VALUE"
@@ -629,7 +630,7 @@ declare namespace postgres {
 
 		/** Sends it now instead of when awaited */
 		execute(): this;
-		/** Cancels it, sent or not. The promise resolves once the server has handled the cancel request; at once if no request is needed, as for a query not sent yet; or, for a query sent behind another, when the connection closes before then, which fails the query anyway. It rejects if the cancel request cannot be sent, but leaving that rejection unhandled does not crash the process. */
+		/** Cancels it, sent or not. The promise resolves once the server has handled the cancel request; at once if no request is needed, as for a query not sent yet; or, for a query sent behind another, when the connection closes before then, which fails the query anyway. It rejects if the cancel request cannot be sent, and with CANCEL_NOT_SENT, sending no request, if another query was already sent after this one on its connection, since the request could cancel that query instead; the query then runs until it finishes on its own. Leaving the rejection unhandled does not crash the process. */
 		cancel(): Promise<void>;
 		/**
 		 * Cancels it when the signal aborts, ignoring a cancel request that cannot be sent:

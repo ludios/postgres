@@ -345,6 +345,9 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		// How many local exchanges wait for settle_soon() to settle them; they count as in flight.
 		settling = 0,
 		fence: Exchange | null = null,
+		// The exchange whose messages write() is making, which runs user code (a debug callback, a
+		// custom type's serializer) that may cancel a query; null otherwise
+		writing: Exchange | null = null,
 		drained: (() => void) | null = null,
 		status = ready.status,
 		flushing = false,
@@ -541,11 +544,14 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	function write(x: Exchange) {
 		const mark = out.length;
 		let result: unknown;
+		writing = x;
 		try {
 			result = messages(x);
 		} catch (error) {
 			x.own = as_error(error);
 			result = skip;
+		} finally {
+			writing = null;
 		}
 		if (result === skip) {
 			out.truncate(mark);
@@ -1017,12 +1023,49 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	}
 
 	/**
+	 * A cancel request names the backend, not a query, so it cancels whatever the backend runs
+	 * when the request arrives. Once the server has finished `x`, that is the next exchange written,
+	 * if there is one; and the client can't tell whether the server has finished `x`.
+	 *
+	 * @param x - an exchange of `sent`
+	 * @returns whether a cancel request for `x` can only cancel `x`: no exchange that the server
+	 *   answers was written after `x`, and write() is not making one
+	 */
+	function nothing_behind(x: UserExchange) {
+		const i = sent.indexOf(x);
+		if (i === -1) {
+			throw new Error("Bug: nothing_behind() needs an exchange of sent");
+		}
+		return writing === null && sent.slice(i + 1).every((y) => y.kind === "local");
+	}
+
+	/**
+	 * Logs that no cancel request is sent for exchange `x`, behind which another exchange was
+	 * written (see nothing_behind()).
+	 * @returns a promise that rejects with CANCEL_NOT_SENT
+	 */
+	function not_sent(x: UserExchange) {
+		log.connection.debug(
+			"cancel request for a query on connection {id} to {target} not sent, since another query was written after it, which the request could cancel instead; sql: {text}",
+			{ id: connection.id, target: where, text: excerpt(text_of(x)) },
+		);
+		return Promise.reject(
+			Errors.generic(
+				"CANCEL_NOT_SENT",
+				"another query was sent after this one on the same connection, and a cancel request could cancel that query instead",
+			),
+		);
+	}
+
+	/**
 	 * Sends a CancelRequest for exchange `x`, the head of `sent`, unless one is in
 	 * flight already, and writes nothing more on this connection until the server
 	 * has closed the cancel connection. PostgreSQL drops a cancel that reaches a backend waiting for its
-	 * next command, so the cancel can't hit a query written after that.
+	 * next command, so the cancel can't hit a query written after that. If an exchange was written
+	 * behind `x` already, sends nothing (see nothing_behind()).
 	 *
-	 * @returns a promise that settles as the CancelRequest does
+	 * @returns a promise that settles as the CancelRequest does, or that rejects with
+	 *   CANCEL_NOT_SENT
 	 */
 	function stop(x: UserExchange) {
 		// A cancel request for anything else would hit whatever the backend runs next
@@ -1032,6 +1075,9 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			throw new Error("Bug: stop() needs sent[0], but got " + got);
 		}
 		if (!x.stopping) {
+			if (!nothing_behind(x)) {
+				return not_sent(x);
+			}
 			x.stopped = true;
 			x.stopping = ready.cancel();
 			// The server drops a cancel request that arrives between two messages of an
@@ -1138,6 +1184,9 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			// Every call gets the same promise. Until then nothing more is written, since the cancel
 			// request could hit it.
 			if (!x.cancel) {
+				if (!nothing_behind(x)) {
+					return not_sent(x);
+				}
 				x.cancel = Promise.withResolvers<void>();
 				// Once `x` is the head, stop() holds the connection too, and its hold reports a failed
 				// cancel request, so this one only waits
@@ -2256,7 +2305,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 * cancel the COPY. A cancel request aborts the transaction block that the COPY
 	 * runs in, also one begun earlier in the same query, and it can hit a query
 	 * written behind the COPY, so only a COPY in progress that is the first
-	 * statement of its query, outside a transaction block, and alone on the wire.
+	 * statement of its query, outside a transaction block, with nothing behind it.
 	 */
 	function cancellable(item: CopyExchange) {
 		return (
@@ -2264,7 +2313,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			status === "I" &&
 			!item.error &&
 			!(item.kind === "simple" && item.results.length) &&
-			sent.length === 1
+			nothing_behind(item)
 		);
 	}
 
