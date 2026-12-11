@@ -346,7 +346,8 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		settling = 0,
 		fence: Exchange | null = null,
 		// The exchange whose messages write() is making, which runs user code (a debug callback, a
-		// custom type's serializer) that may cancel a query; null otherwise
+		// custom type's serializer) that may cancel a query; null otherwise. See nothing_behind() and
+		// release().
 		writing: Exchange | null = null,
 		drained: (() => void) | null = null,
 		status = ready.status,
@@ -510,6 +511,12 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	}
 
 	function release() {
+		// Called from user code that write() runs, by cancel() of a waiting query. The loop of the
+		// release() that called write() goes on once write() returns; writing now would put the next
+		// exchange in `sent` ahead of the one whose messages are already in `out`.
+		if (writing !== null) {
+			return;
+		}
 		for (let x = pending[0]; !blocker && x !== undefined && x !== fence; x = pending[0]) {
 			// Before each write, because write() runs user code (a debug callback, a custom type's
 			// serializer) that may cancel a query, and a cancel starts a hold

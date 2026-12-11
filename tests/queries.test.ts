@@ -349,6 +349,36 @@ test("Cancel returns a promise", async () => {
 	expect([cancelled instanceof Promise, error.code]).toEqual([true, "57014"]);
 });
 
+test("A debug callback that cancels a waiting query doesn't swap the answers of the queries around it", async () => {
+	let cancel_b: (() => Promise<unknown>) | null = null;
+	await using sql = postgres({
+		...options,
+		max: 1,
+		idle_timeout: null,
+		// Called once `a` is in the write buffer, as the connection writes the queries that waited
+		debug: (_connection, text) => {
+			if (cancel_b !== null && text.includes("'a'")) {
+				void cancel_b();
+			}
+		},
+	});
+	await using reserved = await sql.reserve();
+	const [{ pid }] = await reserved`select pg_backend_pid() as pid`,
+		sleeping = reserved`select pg_sleep(1)`.execute();
+	sleeping.catch(() => {});
+	await until_sleeping(pid);
+	// Until the server has handled the cancel request, the reserved connection's queries wait
+	const cancelled = sleeping.cancel(),
+		a = reserved`select 'a' as x`.execute(),
+		b = reserved`select 'b' as x`.execute(),
+		c = reserved`select 'c' as x`.execute();
+	b.catch(() => {});
+	cancel_b = () => b.cancel();
+	await cancelled;
+	const [[{ x }], [{ x: z }]] = await Promise.all([a, c]);
+	expect([x, z, await b.catch((e) => e.code)]).toEqual(["a", "c", "57014"]);
+});
+
 test("A cancel that reaches the server after its query has finished does not cancel the next query", async () => {
 	// Without an idle timeout, the next query has to run on the same connection
 	await using sql = postgres({ ...options, max: 1, idle_timeout: null });
