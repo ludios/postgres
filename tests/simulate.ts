@@ -280,7 +280,11 @@ async function simulate(seed: number) {
 	}
 
 	/**
-	 * Cancels query `q`, whose id is `id`, after up to `ms` milliseconds, in 30% of the calls.
+	 * Cancels query `q` after up to `ms` milliseconds, in 30% of the calls. From the call of its
+	 * cancel() on, `cancelled` has `id`, unless cancel() refuses with CANCEL_NOT_SENT: no cancel
+	 * request names the query then.
+	 * @param q - a query that has not been awaited yet
+	 * @param id - the query's id
 	 * @returns `q`
 	 */
 	function cancel_sometimes(q: any, id: number, ms: number) {
@@ -288,7 +292,11 @@ async function simulate(seed: number) {
 			clock.timers.setTimeout(
 				() => {
 					cancelled.add(id);
-					return Promise.resolve(q.cancel()).catch(() => {});
+					return Promise.resolve(q.cancel()).catch((e: any) => {
+						if (e && e.code === "CANCEL_NOT_SENT") {
+							cancelled.delete(id);
+						}
+					});
 				},
 				random.int(0, ms),
 			);
@@ -297,19 +305,25 @@ async function simulate(seed: number) {
 	}
 
 	/**
-	 * Makes a query of `kind` on `sql`, which fails with 57014 only if its own cancel() was called:
-	 * a cancel request for another query must not cancel it.
+	 * Records a violation if `promise`, of query `id`, rejects with 57014 although `cancelled` lacks
+	 * `id`: a cancel request for another query canceled it.
+	 * @param kind - the kind of the query, for the violation's text
+	 * @returns `promise`
 	 */
-	function query(sql: any, kind: string, scope: number): Promise<unknown> {
-		const id = next++;
-		return Promise.resolve(issue(sql, kind, scope, id)).catch((e: any) => {
+	function misdirected(kind: string, id: number, promise: unknown): Promise<unknown> {
+		return Promise.resolve(promise).catch((e: any) => {
 			if (e && e.code === "57014" && !cancelled.has(id)) {
-				violations.push(kind + " " + id + " was canceled, but its cancel() was never called");
+				violations.push(kind + " " + id + " was canceled, but no cancel request named it");
 			}
 			throw e;
 		});
 	}
 
+	/**
+	 * Makes query `id` for query(), which says what `sql`, `kind` and `scope` are.
+	 * @returns the query's promise, which records a violation if the query gets the wrong rows, or
+	 *   succeeds although it is meant to fail; it rejects with any other error of the query
+	 */
 	function issue(sql: any, kind: string, scope: number, id: number): Promise<unknown> {
 		const k = random.int(1, 5);
 		if (kind === "rows") {
@@ -369,6 +383,17 @@ async function simulate(seed: number) {
 				);
 		}
 		return sql`select ${id}::int as id, ${scope}::int as scope`.then(expect(kind, id, scope, 1));
+	}
+
+	/**
+	 * Makes a query of `kind` on `sql` (the pool, a reserved connection or a transaction), whose
+	 * rows have `scope`: 0, or the id of the transaction or reserved connection.
+	 * @returns the query's promise, which records a violation if a cancel request for another query
+	 *   canceled it (see misdirected())
+	 */
+	function query(sql: any, kind: string, scope: number): Promise<unknown> {
+		const id = next++;
+		return misdirected(kind, id, issue(sql, kind, scope, id));
 	}
 
 	function scoped(sql: any, scope: number) {
@@ -449,14 +474,19 @@ async function simulate(seed: number) {
 			return settle(
 				"cursor",
 				id,
-				sql`select ${id}::int as id, ${0}::int as scope from rows(${k}::int)`
-					.cursor(random.int(1, 3), (rows: Row[]) => {
-						n += rows.length;
-						return check(rows);
-					})
-					.then(
-						() => n !== k && violations.push("cursor " + id + " got " + n + " rows, expected " + k),
-					),
+				misdirected(
+					"cursor",
+					id,
+					sql`select ${id}::int as id, ${0}::int as scope from rows(${k}::int)`
+						.cursor(random.int(1, 3), (rows: Row[]) => {
+							n += rows.length;
+							return check(rows);
+						})
+						.then(
+							() =>
+								n !== k && violations.push("cursor " + id + " got " + n + " rows, expected " + k),
+						),
+				),
 			);
 		}
 		const id = next;
