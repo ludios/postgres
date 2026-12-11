@@ -379,6 +379,29 @@ test("A debug callback that cancels a waiting query doesn't swap the answers of 
 	expect([x, z, await b.catch((e) => e.code)]).toEqual(["a", "c", "57014"]);
 });
 
+test("A debug callback that releases a reserved connection doesn't swap the answers of its query and the next", async () => {
+	let release_reserved: (() => void) | null = null;
+	await using sql = postgres({
+		...options,
+		max: 1,
+		idle_timeout: null,
+		// Called once the reserved query is in the write buffer
+		debug: (_connection, text) => {
+			if (release_reserved !== null && text.includes("11 as x")) {
+				const release = release_reserved;
+				release_reserved = null;
+				release();
+			}
+		},
+	});
+	const reserved = await sql.reserve(),
+		// Waits for the pool's only connection, which the release gives it
+		waiting = sql`select 22 as x`.execute();
+	release_reserved = () => reserved.release();
+	const [[{ x }], [{ x: y }]] = await Promise.all([reserved`select 11 as x`, waiting]);
+	expect([x, y]).toEqual([11, 22]);
+});
+
 test("A cancel that reaches the server after its query has finished does not cancel the next query", async () => {
 	// Without an idle timeout, the next query has to run on the same connection
 	await using sql = postgres({ ...options, max: 1, idle_timeout: null });

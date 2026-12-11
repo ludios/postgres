@@ -385,7 +385,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return status;
 		},
 		get inflight() {
-			return sent.length + pending.length + settling;
+			return sent.length + pending.length + settling + (writing === null ? 0 : 1);
 		},
 		/**
 		 * Whether an exchange that must run alone, such as a cursor or a stream, is in flight, or a
@@ -499,27 +499,27 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			pending.splice(pending.indexOf(fence), 0, x);
 		} else if (x.ends && open.size) {
 			pending.push((fence = x));
-		} else if (blocker || cancelling || pending.length) {
-			pending.push(x);
 		} else {
-			write(x);
-			schedule();
-			return;
+			pending.push(x);
 		}
 
 		release();
 	}
 
+	/**
+	 * Writes what waits in `pending`, in order, unless an exchange must run alone, a cancel request
+	 * holds the connection, or write() is making an exchange. User code that write() runs (a debug
+	 * callback, a custom type's serializer) can call this, by cancel() of a waiting query, or by
+	 * queue() of a query that the pool gives the connection (say, after a release of its lease).
+	 * Writing then would put the next exchange in `sent` ahead of the one whose messages are in
+	 * `out` already; the release() that called write() goes on once write() returns.
+	 */
 	function release() {
-		// Called from user code that write() runs, by cancel() of a waiting query. The loop of the
-		// release() that called write() goes on once write() returns; writing now would put the next
-		// exchange in `sent` ahead of the one whose messages are already in `out`.
 		if (writing !== null) {
 			return;
 		}
 		for (let x = pending[0]; !blocker && x !== undefined && x !== fence; x = pending[0]) {
-			// Before each write, because write() runs user code (a debug callback, a custom type's
-			// serializer) that may cancel a query, and a cancel starts a hold
+			// Nothing is written while a cancel request holds the connection (see hold())
 			if (cancelling) {
 				break;
 			}
@@ -549,6 +549,9 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	}
 
 	function write(x: Exchange) {
+		if (writing !== null) {
+			throw new Error("Bug: write() was called while it made the messages of another exchange");
+		}
 		const mark = out.length;
 		let result: unknown;
 		writing = x;
