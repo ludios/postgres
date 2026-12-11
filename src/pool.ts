@@ -295,7 +295,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 			if (options.scheduler) {
 				q.cost = known;
 			}
-			q.alone = (!!known && free && alone(known)) || lonely(q);
+			q.alone = !!known && free && alone(known);
 			place(
 				{
 					kind: "query",
@@ -321,8 +321,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 		if (options.scheduler) {
 			q.cost = statement.cost;
 		}
-		q.alone =
-			(free && alone(statement.live ? statement : statements.known(built.text))) || lonely(q);
+		q.alone = free && alone(statement.live ? statement : statements.known(built.text));
 		place(
 			{
 				kind: "query",
@@ -461,6 +460,11 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 		}
 
 		job.q.connection = c;
+		// Here, not as the query is placed, so that a signal given while it waited counts, and so
+		// does what the scheduler learned meanwhile
+		if (lonely(job.q)) {
+			job.q.alone = true;
+		}
 		if (job.simple !== null) {
 			c.simple(job.q, job.simple);
 		} else {
@@ -1791,11 +1795,14 @@ function alone(x: Known | Statement) {
 /**
  * A cancel request for a query with another written behind it isn't sent, since the request could
  * cancel that one instead (see stop() in connection.ts). So a query that may be canceled runs alone:
- * the pool gives it a connection with nothing in flight, and nothing is written behind it.
+ * its connection writes it once nothing else is in flight, and nothing behind it until it has
+ * finished, and the pool gives that connection no other queries meanwhile (see release() and
+ * `exclusive` in connection.ts).
  *
- * @param q - a query whose `cost` is set, if the scheduler is on
- * @returns whether `q` has a signal (see Query.signal()), unless the scheduler has measured its
- *   statement under `slow` milliseconds, since canceling a quick statement gains nothing
+ * @param q - a query that the pool hands to a connection, whose `cost` is set if the scheduler is on
+ * @returns whether `q` has a signal (see Query.signal()), unless the scheduler's estimate of its
+ *   statement is under `slow` milliseconds: such a statement is pipelined as usual, and a cancel of
+ *   it is refused if another query was written behind it
  */
 function lonely(q: Query) {
 	return q.aborts !== null && !(q.cost && q.cost.est !== undefined && q.cost.est < slow);

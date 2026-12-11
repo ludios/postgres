@@ -425,14 +425,56 @@ test("A query canceled by its own debug callback fails with 57014 without being 
 
 test("A query given .signal() runs alone, so that its signal can cancel it while other queries wait", async () => {
 	await using sql = postgres({ ...options, max: 1, idle_timeout: null });
-	await sql`select 1`;
-	const before = sql`select pg_sleep(0.1), 1 as x`.execute(),
-		sleeping = sql`select pg_sleep(5)`.signal(AbortSignal.timeout(300)).execute(),
-		after = sql`select 2 as x`.execute(),
-		started = performance.now(),
-		code = await sleeping.catch((e) => e.code),
-		ms = performance.now() - started;
-	expect([code, ms < 2000, (await before)[0].x, (await after)[0].x]).toEqual(["57014", true, 1, 2]);
+	const [{ pid }] = await sql`select pg_backend_pid() as pid`,
+		controller = new AbortController(),
+		before = sql`select pg_sleep(0.1), 1 as x`.execute(),
+		sleeping = sql`select pg_sleep(5)`.signal(controller.signal).execute(),
+		after = sql`select 2 as x`.execute();
+	await before;
+	await until_sleeping(pid);
+	controller.abort();
+	expect([await sleeping.catch((e) => e.code), (await after)[0].x]).toEqual(["57014", 2]);
+});
+
+test("A query given .signal() waits for what is in flight on its connection, so that an abort meanwhile keeps it from running", async () => {
+	await using sql = postgres({ ...options, max: 1, idle_timeout: null });
+	await using reserved = await sql.reserve();
+	await reserved`create temp table signaled (x int)`;
+	const controller = new AbortController(),
+		sleeping = reserved`select pg_sleep(0.3)`.execute(),
+		inserting = reserved`insert into signaled values (1)`.signal(controller.signal).execute();
+	await delay(50);
+	controller.abort();
+	const code = await inserting.catch((e) => e.code);
+	await sleeping;
+	const [{ count }] = await reserved`select count(*)::int as count from signaled`;
+	expect([code, count]).toEqual(["57014", 0]);
+});
+
+test("A query given .signal() doesn't hold back the queries after it while another connection can take them", async () => {
+	await using sql = postgres({ ...options, max: 2, idle_timeout: null, queue_timeout: 0.15 });
+	const busy = [sql`select pg_sleep(0.4)`.execute(), sql`select pg_sleep(0.4)`.execute()];
+	await delay(50);
+	const signaled = sql`select 1 as signaled`.signal(new AbortController().signal).execute(),
+		plain = sql`select 1 as plain`.execute();
+	expect([(await signaled)[0].signaled, (await plain)[0].plain]).toEqual([1, 1]);
+	await Promise.all(busy);
+});
+
+test("A signal given to a query that waits for a connection makes it run alone", async () => {
+	await using sql = postgres({ ...options, max: 1, idle_timeout: null });
+	const reserved = await sql.reserve(),
+		[{ pid }] = await reserved`select pg_backend_pid() as pid`,
+		controller = new AbortController(),
+		sleeping = sql`select pg_sleep(5)`.execute(),
+		after = sql`select 2 as x`.execute();
+	// Both wait in the pool's queue until the release
+	await delay(20);
+	void sleeping.signal(controller.signal);
+	reserved.release();
+	await until_sleeping(pid);
+	controller.abort();
+	expect([await sleeping.catch((e) => e.code), (await after)[0].x]).toEqual(["57014", 2]);
 });
 
 test("A query given .signal() in a transaction runs alone, so that its signal can cancel it", async () => {
@@ -451,15 +493,27 @@ test("A query given .signal() in a transaction runs alone, so that its signal ca
 
 test("A query given .signal() is pipelined if the scheduler measured its statement as quick", async () => {
 	await using sql = postgres({ ...options, max: 2 });
-	await sql`select 1 as quick`;
-	await sql`select 1 as quick`;
+	// The estimate starts at the first run's time, which may be long on a busy machine
+	for (let i = 0; i < 50; i++) {
+		const warm = sql`select 1 as quick`;
+		await warm;
+		if ((warm as any).cost.est < 100) {
+			break;
+		}
+	}
 	const signal = new AbortController().signal,
 		quick = sql`select 1 as quick`.signal(signal),
 		unknown = sql`select 1 as unknown`.signal(signal),
+		simple = sql`select 1 as simple`.simple().signal(signal),
 		plain = sql`select 1 as plain`;
-	await Promise.all([quick, unknown, plain]);
+	await Promise.all([quick, unknown, simple, plain]);
 	// `alone` is internal: whether the query had its connection to itself
-	expect([quick, unknown, plain].map((q) => (q as any).alone)).toEqual([false, true, false]);
+	expect([quick, unknown, simple, plain].map((q) => (q as any).alone)).toEqual([
+		false,
+		true,
+		true,
+		false,
+	]);
 });
 
 test("A cancel that reaches the server after its query has finished does not cancel the next query", async () => {

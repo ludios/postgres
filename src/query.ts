@@ -245,8 +245,8 @@ export class Query extends Promise<any> {
 
 	/**
 	 * Cancels this Query (see `cancel()`) when `signal` aborts, or right away if it has aborted.
-	 * A signal given before is let go. Given before the pool places the query, a signal makes the
-	 * query run alone on its connection, unless the scheduler measured its statement as quick (see
+	 * A signal given before is let go. A query that has a signal when the pool hands it to a
+	 * connection runs alone there, unless the scheduler's estimate of its statement is quick (see
 	 * lonely() in pool.ts).
 	 *
 	 * @param signal An AbortSignal; if null or undefined, this does nothing.

@@ -390,14 +390,15 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return sent.length + pending.length + settling + (writing === null ? 0 : 1);
 		},
 		/**
-		 * Whether an exchange that must run alone, such as a cursor or a stream, is in flight, or a
-		 * cancel request holds the connection (see `held`). The pool pipelines nothing onto an
-		 * exclusive connection. A query of its lease (if it has one) still comes to it, and waits in
-		 * `pending` until that exchange has ended and no cancel request holds the connection (while a
-		 * COPY's stream is open, queue() fails it instead)
+		 * Whether an exchange that must run alone, such as a cursor or a stream, is in flight, or
+		 * waits in `pending` for what is in flight to end (see release()), or a cancel request holds
+		 * the connection (see `held`). The pool pipelines nothing onto an exclusive connection. A
+		 * query of its lease (if it has one) still comes to it, and waits in `pending` until that
+		 * exchange has ended and no cancel request holds the connection (while a COPY's stream is
+		 * open, queue() fails it instead)
 		 */
 		get exclusive() {
-			return (!!blocker && exclusive(blocker)) || cancelling > 0;
+			return (!!blocker && exclusive(blocker)) || cancelling > 0 || pending.some((x) => x.alone);
 		},
 		/**
 		 * Whether a cancel request holds the connection: until the server has handled the request,
@@ -521,8 +522,10 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return;
 		}
 		for (let x = pending[0]; !blocker && x !== undefined && x !== fence; x = pending[0]) {
-			// Nothing is written while a cancel request holds the connection (see hold())
-			if (cancelling) {
+			// Nothing is written while a cancel request holds the connection (see hold()). An
+			// exchange that must run alone waits for what is in flight to end: a query that may be
+			// canceled (see lonely() in pool.ts) is then still unsent if its cancel comes meanwhile.
+			if (cancelling || (x.alone && sent.length)) {
 				break;
 			}
 			pending.shift();
