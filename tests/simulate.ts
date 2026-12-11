@@ -84,6 +84,8 @@ async function simulate(seed: number) {
 		random = Random(seed),
 		clock = Clock((e) => violations.push("uncaught in a timer: " + ((e && e.stack) || e))),
 		clients: End[] = [],
+		// The ids of the queries whose cancel() was called
+		cancelled = new Set<number>(),
 		config = {
 			max: random.pick([1, 2, 3, 5]),
 			prepare: random.chance(0.8),
@@ -277,13 +279,42 @@ async function simulate(seed: number) {
 		return x;
 	}
 
+	/**
+	 * Cancels query `q`, whose id is `id`, after up to `ms` milliseconds, in 30% of the calls.
+	 * @returns `q`
+	 */
+	function cancel_sometimes(q: any, id: number, ms: number) {
+		if (random.chance(0.3)) {
+			clock.timers.setTimeout(
+				() => {
+					cancelled.add(id);
+					return Promise.resolve(q.cancel()).catch(() => {});
+				},
+				random.int(0, ms),
+			);
+		}
+		return q;
+	}
+
+	/**
+	 * Makes a query of `kind` on `sql`, which fails with 57014 only if its own cancel() was called:
+	 * a cancel request for another query must not cancel it.
+	 */
 	function query(sql: any, kind: string, scope: number): Promise<unknown> {
 		const id = next++;
+		return Promise.resolve(issue(sql, kind, scope, id)).catch((e: any) => {
+			if (e && e.code === "57014" && !cancelled.has(id)) {
+				violations.push(kind + " " + id + " was canceled, but its cancel() was never called");
+			}
+			throw e;
+		});
+	}
+
+	function issue(sql: any, kind: string, scope: number, id: number): Promise<unknown> {
 		const k = random.int(1, 5);
 		if (kind === "rows") {
-			return sql`select ${id}::int as id, ${scope}::int as scope from rows(${k}::int)`.then(
-				expect(kind, id, scope, k),
-			);
+			const q = sql`select ${id}::int as id, ${scope}::int as scope from rows(${k}::int)`;
+			return cancel_sometimes(q, id, 30).then(expect(kind, id, scope, k));
 		}
 
 		if (kind === "fail") {
@@ -310,13 +341,7 @@ async function simulate(seed: number) {
 
 		if (kind === "sleep") {
 			const q = sql`select ${id}::int as id, ${scope}::int as scope sleep(${random.int(1, 500)}::int)`;
-			if (random.chance(0.3)) {
-				clock.timers.setTimeout(
-					() => Promise.resolve(q.cancel()).catch(() => {}),
-					random.int(0, 300),
-				);
-			}
-			return q.then(expect(kind, id, scope, 1));
+			return cancel_sometimes(q, id, 300).then(expect(kind, id, scope, 1));
 		}
 		if (kind === "unsafe") {
 			return sql
