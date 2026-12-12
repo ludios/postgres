@@ -50,6 +50,25 @@ const watch_every = 10_000;
  */
 type Congestion = { since: number; logged: number | null };
 
+/**
+ * An outage of the pool: the time in which its attempts to open a connection fail, from the first
+ * failed attempt until a connection can take queries again
+ */
+type Outage = {
+	/** When the first attempt failed */
+	since: number;
+	/** How many attempts have failed in a row; at least 1 once attempted() has counted the first */
+	attempts: number;
+	/** When the next attempt may be made */
+	next_attempt: number;
+	/** The timer of the next attempt, while one is scheduled */
+	timer: Timer | null;
+	/** The error that new jobs may fail with at once (see fast_failure()); null while the failures look transient */
+	failure: { error: Failure } | null;
+	/** How many requests the pool has rejected during the outage */
+	rejected: number;
+};
+
 const begins = /\bbegin\b/i,
 	starts = /\bstart\b/gi,
 	transaction = /^transaction\b/i;
@@ -225,18 +244,12 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 		resolve_ending: (() => void) | null = null,
 		used = false,
 		end_timer: Timer | null = null,
-		retries = 0,
-		failing_since: number | null = null,
-		next_attempt = 0,
-		retry_timer: Timer | null = null,
+		// The outage that the pool is in, if any: see attempted() and recovered()
+		outage: Outage | null = null,
 		types_loaded = !options.fetch_types,
 		types_error: Failure | null = null,
 		types_failed = 0,
-		// The error of the connection attempts that fail fast, while they do
-		failure: { error: Failure } | null = null,
 		types_loading = false,
-		// How many requests the pool has rejected since its connection attempts began to fail
-		rejected = 0,
 		// Whether the pool has had a connection
 		ever = false,
 		// Whether the pool lost its last connection (not through an orderly close) since it last had one
@@ -400,10 +413,9 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 			return;
 		}
 
-		const failing = failing_fast();
+		const failing = fast_failure();
 		if (failing) {
-			rejected++;
-			reject(job, copy_error(failing.error));
+			reject(job, failing);
 			return;
 		}
 
@@ -562,7 +574,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 			return best;
 		}
 
-		if (connections.size + opening < options.max && !failing_since) {
+		if (connections.size + opening < options.max && outage === null) {
 			return null;
 		}
 
@@ -669,14 +681,15 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 			return;
 		}
 
-		if (failing_since !== null) {
-			if (opening || !waiting.length || retry_timer || [...connections].some((x) => x.loading)) {
+		if (outage !== null) {
+			const current = outage;
+			if (opening || !waiting.length || current.timer || [...connections].some((x) => x.loading)) {
 				return;
 			}
-			const remaining = next_attempt - now();
+			const remaining = current.next_attempt - now();
 			if (remaining > 0) {
-				retry_timer = setTimeout(() => {
-					retry_timer = null;
+				current.timer = setTimeout(() => {
+					current.timer = null;
 					grow();
 				}, remaining);
 			} else {
@@ -705,25 +718,40 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 	function connect() {
 		opening++;
 		watch();
-		if (retry_timer) {
-			clearTimeout(retry_timer);
-			retry_timer = null;
-		}
+		unschedule();
 		(options.open || startup)(options, signal, replacing.length ? replacing.shift() : 0).then(
 			opened,
 			failed,
 		);
 	}
 
+	/** Cancels the timer of the outage's next attempt to connect, if one is scheduled */
+	function unschedule() {
+		if (outage !== null && outage.timer !== null) {
+			clearTimeout(outage.timer);
+			outage.timer = null;
+		}
+	}
+
 	/**
-	 * @returns `failure`, while the pool fails new jobs with it at once: its connection attempts keep
-	 *   failing, none is in progress, the next is not due yet, and no connection could take a job;
-	 *   else null
+	 * @returns a copy of the outage's error, for the caller to fail one new job with at once, which
+	 *   this counts as rejected: the pool's connection attempts keep failing, none is in progress,
+	 *   the next is not due yet, and no connection could take a job. Else null.
 	 */
-	function failing_fast() {
-		return failure && retries > 1 && opening === 0 && now() < next_attempt && stuck()
-			? failure
-			: null;
+	function fast_failure() {
+		if (
+			outage === null ||
+			outage.failure === null ||
+			outage.attempts <= 1 ||
+			opening !== 0 ||
+			now() >= outage.next_attempt ||
+			!stuck()
+		) {
+			return null;
+		}
+
+		outage.rejected++;
+		return copy_error(outage.failure.error);
 	}
 
 	function stuck() {
@@ -757,17 +785,17 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 		lifetime(c);
 		log_at(
 			log.pool,
-			ready.elapsed >= slow_query_ms ? "warning" : !ever || retries || reconnect ? "info" : "debug",
-			retries
+			ready.elapsed >= slow_query_ms ? "warning" : !ever || outage || reconnect ? "info" : "debug",
+			outage
 				? "connected to {target} in {ms} ms, after {retries} failed attempts spanning {down} s" +
-						(rejected ? " ({rejected} requests rejected meanwhile)" : "") +
+						(outage.rejected ? " ({rejected} requests rejected meanwhile)" : "") +
 						": connection {id}, backend pid {pid}, tls {tls}, auth {auth}"
 				: "connected to {target} in {ms} ms: connection {id}, backend pid {pid}, tls {tls}, auth {auth}",
 			{
 				target: target(options, c.host, c.port),
-				retries,
-				down: tenths(failing_since === null ? 0 : now() - failing_since),
-				rejected,
+				retries: outage ? outage.attempts : 0,
+				down: tenths(outage ? now() - outage.since : 0),
+				rejected: outage ? outage.rejected : 0,
 				ms: Math.round(ready.elapsed),
 				id: c.id,
 				pid: ready.backend ? ready.backend.pid : null,
@@ -791,11 +819,10 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 		idle(c);
 	}
 
+	/** Ends the outage, if any: a connection can take queries again */
 	function recovered() {
-		retries = 0;
-		rejected = 0;
-		failing_since = null;
-		failure = null;
+		unschedule();
+		outage = null;
 	}
 
 	function retype() {
@@ -907,18 +934,23 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 	}
 
 	function attempted(error: Failure) {
-		if (failing_since === null) {
-			failing_since = now();
-		}
-		retries++;
-		const delay_s = backoff_seconds(options.backoff, retries);
-		next_attempt = now() + 1000 * delay_s;
+		const current = (outage ??= {
+			since: now(),
+			attempts: 0,
+			next_attempt: 0,
+			timer: null,
+			failure: null,
+			rejected: 0,
+		});
+		current.attempts++;
+		const delay_s = backoff_seconds(options.backoff, current.attempts);
+		current.next_attempt = now() + 1000 * delay_s;
 
 		const transient = !!error && (error.code === "CONNECTION_CLOSED" || error.code === "53300"),
-			expired = options.connect_timeout && now() - failing_since >= options.connect_timeout * 1000;
+			expired = options.connect_timeout && now() - current.since >= options.connect_timeout * 1000;
 
-		failure = !transient || expired ? { error } : null;
-		const rejecting = stuck() && opening === 0 && (failure || ending) ? waiting.length : 0,
+		current.failure = !transient || expired ? { error } : null;
+		const rejecting = stuck() && opening === 0 && (current.failure || ending) ? waiting.length : 0,
 			left = waiting.length - rejecting,
 			rejections = rejecting ? "; rejecting {rejecting} waiting requests with this error" : "";
 		if (ending) {
@@ -938,7 +970,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 					": {reason}",
 				{
 					target: where,
-					retries,
+					retries: current.attempts,
 					rejecting,
 					delay: Math.round(1000 * delay_s),
 					waiting: left,
@@ -948,7 +980,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 			);
 		}
 		if (rejecting) {
-			rejected += rejecting;
+			current.rejected += rejecting;
 			for (const job of waiting.take()) {
 				reject(job, copy_error(error));
 			}
@@ -1448,10 +1480,9 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 			throw Errors.connection("CONNECTION_ENDED", options, options.host[0], options.port[0]);
 		}
 
-		const failing = failing_fast();
+		const failing = fast_failure();
 		if (failing) {
-			rejected++;
-			throw copy_error(failing.error);
+			throw failing;
 		}
 
 		const missing = retype();
@@ -1601,10 +1632,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 			if (timeout !== null) {
 				end_timer = setTimeout(() => destroy(timeout), timeout * 1000);
 			}
-			if (retry_timer) {
-				clearTimeout(retry_timer);
-				retry_timer = null;
-			}
+			unschedule();
 			queueMicrotask(finishing);
 		});
 
@@ -1641,9 +1669,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 			if (end_timer) {
 				clearTimeout(end_timer);
 			}
-			if (retry_timer) {
-				clearTimeout(retry_timer);
-			}
+			unschedule();
 			const resolve = resolve_ending;
 			resolve_ending = null;
 			report_counts(now(), true);
