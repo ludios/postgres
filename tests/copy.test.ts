@@ -292,8 +292,9 @@ test("Canceling a copy to stdout that is being read fails its readable with 5701
 test("Canceling a copy to stdout with a query written behind it leaves its stream alone", async () => {
 	await using sql = postgres({ ...options, max: 1, idle_timeout: null });
 	await sql`select 1`;
-	// Without .readable(), the COPY doesn't keep the query behind it from being written
-	const query = sql.unsafe("copy (select generate_series(1, 1000)) to stdout").execute(),
+	// Without .readable(), the COPY doesn't keep the query behind it from being written. More output
+	// than the stream buffers, so that the COPY waits for the reader, still in progress when canceled
+	const query = sql.unsafe("copy (select generate_series(1, 100000)) to stdout").execute(),
 		behind = sql`select 1 as x`.execute(),
 		readable = (await query) as unknown as stream.Readable,
 		cancelled = query.cancel().catch((e) => e.code);
@@ -301,7 +302,7 @@ test("Canceling a copy to stdout with a query written behind it leaves its strea
 	for await (const chunk of readable) {
 		lines += String(chunk).split("\n").length - 1;
 	}
-	expect([await cancelled, lines, (await behind)[0].x]).toEqual(["CANCEL_NOT_SENT", 1000, 1]);
+	expect([await cancelled, lines, (await behind)[0].x]).toEqual(["CANCEL_NOT_SENT", 100000, 1]);
 });
 
 test("Canceling a copy to stdout whose readable was destroyed in a transaction stops it, and aborts the transaction", async () => {
