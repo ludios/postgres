@@ -305,200 +305,6 @@ export class Pool {
 		};
 	}
 
-	/**
-	 * Runs `q`: places it on a connection, or queues it until a connection can take it.
-	 * @param lease - the lease that `q` belongs to, if any; `q` then runs on the lease's connection
-	 */
-	query(q: Query, lease?: Lease) {
-		if (this.#ending && !lease) {
-			q.reject(
-				query_error(
-					Errors.connection(
-						"CONNECTION_ENDED",
-						this.#options,
-						this.#options.host[0],
-						this.#options.port[0],
-					),
-					q,
-					this.#options.debug,
-				),
-			);
-			return;
-		}
-
-		let built: Built;
-		try {
-			built = q.build();
-		} catch (error) {
-			this.#unbuilt(q, error, lease);
-			return;
-		}
-
-		const free = !lease && this.#options.max !== 1;
-
-		if (q.options.simple && !built.values.length) {
-			const known = free || this.#options.scheduler ? this.#statements.known(built.text) : null;
-			if (this.#options.scheduler) {
-				q.cost = known;
-			}
-			q.alone = !!known && free && alone(known);
-			this.#place(
-				{
-					kind: "query",
-					q,
-					simple: built.text,
-					statement: null,
-					exclusive: q.streaming || q.alone,
-					timer: null,
-					since: 0,
-				},
-				lease,
-			);
-			return;
-		}
-
-		if (q.only_describe) {
-			this.#describe_only(q, built, lease);
-			return;
-		}
-
-		const statement = this.#statements.get(
-			built,
-			this.#options.prepare && q.options.prepare !== false,
-		);
-		q.wire = { statement, built };
-		if (this.#options.scheduler) {
-			q.cost = statement.cost;
-		}
-		q.alone = free && alone(statement.live ? statement : this.#statements.known(built.text));
-		this.#place(
-			{
-				kind: "query",
-				q,
-				simple: null,
-				statement,
-				exclusive: !!q.cursor_fn || q.streaming || q.alone,
-				timer: null,
-				since: 0,
-			},
-			lease,
-		);
-	}
-
-	#describe_only(q: Query, built: Built, lease?: Lease) {
-		const start = (c: Pooled) => {
-			q.connection = c;
-			c.describe(built.text, built.oids, () => {
-				q.written = this.#timers.now();
-			}).then(
-				({ params, columns }) =>
-					q.resolve({ string: built.text, types: params, name: "", columns }),
-				(error: Error) => q.reject(query_error(error, q, this.#options.debug)),
-			);
-			if (q.onwrite) {
-				q.onwrite();
-			}
-		};
-		this.#place({ kind: "describe", q, run: start, timer: null, since: 0 }, lease);
-	}
-
-	#unbuilt(q: Query, thrown: unknown, lease?: Lease) {
-		const error = query_error(thrown, q, this.#options.debug);
-		if (!lease || lease.released || lease.connection.closed) {
-			q.reject(error);
-			return;
-		}
-
-		q.connection = lease.connection;
-		lease.connection.local(q, error);
-		if (q.onwrite) {
-			q.onwrite();
-		}
-	}
-
-	#place(job: Waiting & (QueryJob | DescribeJob), lease?: Lease) {
-		this.#used = true;
-		const missing = !lease && this.#retype();
-
-		if (missing) {
-			this.#reject(job, missing);
-			return;
-		}
-
-		if (job.q.cancelled) {
-			job.q.reject(query_error(Errors.canceled(), job.q, this.#options.debug));
-			return;
-		}
-
-		if (lease) {
-			if (lease.connection.closed) {
-				job.q.reject(query_error(copy_error(lease.connection.closed), job.q, this.#options.debug));
-			} else if (lease.released) {
-				job.q.reject(query_error(ended(lease), job.q, this.#options.debug));
-			} else {
-				this.#run(lease.connection, job);
-			}
-			return;
-		}
-
-		if (this.#signal.aborted) {
-			this.#reject(
-				job,
-				Errors.connection(
-					"CONNECTION_DESTROYED",
-					this.#options,
-					this.#options.host[0],
-					this.#options.port[0],
-				),
-			);
-			return;
-		}
-
-		const failing = this.#fail_fast();
-		if (failing) {
-			this.#reject(job, copy_error(failing.error));
-			return;
-		}
-
-		const c = this.#waiting.length === 0 && this.#pick(job);
-		if (c) {
-			this.#run(c, job);
-			return;
-		}
-
-		this.#waiting.push(this.#wait(job));
-		this.#drain();
-	}
-
-	#wait(job: Job) {
-		job.since = this.#timers.now();
-		this.#watch();
-		if (!this.#options.queue_timeout) {
-			return job;
-		}
-
-		job.timer = this.#timers.setTimeout(() => {
-			job.timer = null;
-			if (this.#waiting.remove((x) => x === job)) {
-				this.#timed_out(job);
-				this.#reject(
-					job,
-					Errors.generic(
-						"QUEUE_TIMEOUT",
-						"Waited more than " + this.#options.queue_timeout + " seconds for a connection",
-					),
-				);
-				// The jobs that waited behind it, say behind a job that needs an idle connection, may
-				// go now
-				this.#drain();
-			}
-		}, this.#options.queue_timeout * 1000);
-		if (typeof job.timer.unref === "function") {
-			job.timer.unref();
-		}
-		return job;
-	}
-
 	#started(job: Job) {
 		if (job.timer) {
 			this.#timers.clearTimeout(job.timer);
@@ -506,83 +312,244 @@ export class Pool {
 		}
 	}
 
-	#run(c: Pooled, job: Waiting & (QueryJob | DescribeJob)) {
+	#reject(job: Job, error: Error) {
 		this.#started(job);
-		// A cancel() that came after the job left the queue, from code that ran meanwhile (such as a
-		// log sink of the queue's emptying), found the query in neither the queue nor a connection
-		if (job.q.cancelled) {
-			job.q.reject(query_error(Errors.canceled(), job.q, this.#options.debug));
-			return;
-		}
-		this.#hold(c);
-
-		if (job.kind === "describe") {
-			job.run(c);
-			return;
-		}
-
-		job.q.connection = c;
-		// Here, not as the query is placed, so that a signal given while it waited counts, and so
-		// does what the scheduler learned meanwhile
-		if (lonely(job.q)) {
-			job.q.alone = true;
-		}
-		if (job.simple !== null) {
-			c.simple(job.q, job.simple);
+		if (job.kind === "lease") {
+			job.reject(error);
 		} else {
-			c.send(job.q);
-		}
-		if (job.q.onwrite) {
-			job.q.onwrite();
+			job.q.reject(query_error(error, job.q, this.#options.debug));
 		}
 	}
 
-	#drain() {
-		for (let job = this.#waiting.peek(); job !== undefined; job = this.#waiting.peek()) {
-			const c = this.#pick(job);
-
-			if (!c && !this.#copying(job)) {
-				break;
-			}
-
-			if (!c) {
-				this.#waiting.remove((x) => x === job);
-				this.#reject(
-					job,
-					Errors.generic("COPY_IN_PROGRESS", "You cannot execute queries during copy"),
-				);
-				continue;
-			}
-			this.#waiting.shift();
-			if (job.kind === "lease") {
-				this.#grant(c, job);
-			} else {
-				this.#run(c, job);
-			}
+	#hold(c: Pooled) {
+		if (this.#options.unref_sockets) {
+			c.ref();
 		}
-		if (this.#waiting.length) {
-			this.#event("wait", null, { waiting: this.#waiting.length });
+	}
+
+	#unref<T extends { unref?: () => unknown } | null | undefined>(timer: T): T {
+		if (this.#options.unref_sockets && timer && typeof timer.unref === "function") {
+			timer.unref();
 		}
-		this.#congested();
-		this.#grow();
+		return timer;
+	}
+
+	/** @returns how many exchanges the connections have in flight, in all */
+	#inflight() {
+		let n = 0;
+		this.#connections.forEach((c) => (n += c.inflight));
+		return n;
+	}
+
+	/** @returns how many connections are leased */
+	#leased() {
+		let n = 0;
+		this.#connections.forEach((c) => (n += c.lease ? 1 : 0));
+		return n;
 	}
 
 	/**
-	 * @returns whether `job`, a query or a describe that can't go now, must fail with
-	 *   COPY_IN_PROGRESS: every connection is in a COPY that takes data from a stream, and the pool
-	 *   can't open another, nor is it opening one, which the job could wait for
+	 * Publishes a message on the pool channel, if anyone listens to it.
+	 * @param name - the event
+	 * @param c - the connection that the event is about, or null
+	 * @param extra - more fields for the message
 	 */
-	#copying(job: Job) {
-		if (job.kind === "lease" || this.#opening > 0 || this.#connections.size < this.#options.max) {
-			return false;
+	#event(name: string, c: Pooled | null, extra?: Record<string, unknown>) {
+		const channel = channels.pool;
+		if (!channel || !listened(channel)) {
+			return;
 		}
 
-		for (const c of this.#connections) {
-			if (!c.copying) {
-				return false;
-			}
+		channel.publish({
+			event: name,
+			connection: c ? c.id : null,
+			host: c ? c.host : null,
+			port: c ? c.port : null,
+			database: this.#options.database,
+			stats: this.stats,
+			...extra,
+		});
+	}
+
+	/**
+	 * Logs waits for a connection that timed out.
+	 * @param x - what the throttle reports: how many, in the last how many seconds
+	 * @param kind - for the line of one request's own: what it was (`a query`, `sql.begin()` or
+	 *   `sql.reserve()`); undefined for a flush, whose requests may be seconds old
+	 */
+	#log_timeouts(x: { count: number; since: number }, kind?: string) {
+		if (kind !== undefined) {
+			log.pool.warn(
+				"{kind} waited {queue_timeout} s for a connection to {target} and was rejected with QUEUE_TIMEOUT",
+				{ kind, queue_timeout: this.#options.queue_timeout, target: this.#where },
+			);
+		} else if (x.count === 1) {
+			log.pool.warn(
+				"one more request for a connection to {target} timed out in the last {since} s (queue_timeout {queue_timeout} s) and was rejected with QUEUE_TIMEOUT",
+				{ since: x.since, queue_timeout: this.#options.queue_timeout, target: this.#where },
+			);
+		} else {
+			log.pool.warn(
+				"{count} requests for a connection to {target} timed out in the last {since} s (queue_timeout {queue_timeout} s) and were rejected with QUEUE_TIMEOUT",
+				{
+					count: x.count,
+					since: x.since,
+					queue_timeout: this.#options.queue_timeout,
+					target: this.#where,
+				},
+			);
 		}
-		return true;
+	}
+
+	/**
+	 * Counts a wait for a connection that timed out, and logs it: at once, or, within
+	 * `logged_every_ms` of the last such line, with the ones that came since (see Throttle).
+	 * @param job - the request that timed out
+	 */
+	#timed_out(job: Job) {
+		const x = this.#queue_timeouts.hit(this.#timers.now());
+		if (x === null) {
+			return;
+		}
+		this.#log_timeouts(x, job.kind === "lease" ? lease_name(job.lease) : "a query");
+	}
+
+	/**
+	 * Logs the throttled counts that are due (see Throttle.flush()), or, at the pool's end, all of
+	 * them (Throttle.drain()), as no line would come for them after it.
+	 * @param t - now
+	 * @param final - whether the pool ends
+	 */
+	#report_counts(t: number, final: boolean) {
+		const timeouts = final ? this.#queue_timeouts.drain(t) : this.#queue_timeouts.flush(t);
+		if (timeouts !== null) {
+			this.#log_timeouts(timeouts);
+		}
+		const trouble = final ? this.#events.trouble.drain(t) : this.#events.trouble.flush(t);
+		if (trouble !== null) {
+			log.connection.error(
+				trouble.count === 1
+					? "one more server error about the server's own trouble (SQLSTATE class 53, 58 or XX) came from {target} in the last {since} s"
+					: "{count} more server errors about the server's own trouble (SQLSTATE classes 53, 58 and XX) came from {target} in the last {since} s",
+				{ count: trouble.count, target: this.#where, since: trouble.since },
+			);
+		}
+	}
+
+	/**
+	 * Logs that requests wait for a connection, once the queue has been non-empty for
+	 * `congested_after` without a break, and again every `logged_every_ms` while it stays so; the
+	 * queue's emptying ends the congestion (see #queue_emptied()). The line gives the counts that
+	 * tell a pool too small for its load, or a server too slow, from one that cannot connect.
+	 * #drain() and #tick() call this, so the first line comes between `congested_after` and a
+	 * watchdog period after the first wait.
+	 */
+	#congested() {
+		const t = this.#timers.now();
+		if (this.#waiting.length === 0) {
+			return;
+		}
+
+		if (this.#congestion === null) {
+			this.#congestion = { since: t, logged: null };
+			return;
+		}
+		if (
+			t - this.#congestion.since < congested_after ||
+			(this.#congestion.logged !== null && t - this.#congestion.logged < logged_every_ms)
+		) {
+			return;
+		}
+
+		this.#congestion.logged = t;
+		const oldest = this.#waiting.peek();
+		log.pool.warn(
+			"queue for a connection to {target} not empty for {secs} s: {waiting} requests waiting, the oldest for {oldest} s; {open} of {max} connections open ({leased} leased), {opening} opening",
+			{
+				target: this.#where,
+				secs: tenths(t - this.#congestion.since),
+				waiting: this.#waiting.length,
+				oldest: tenths(oldest === undefined ? 0 : t - oldest.since),
+				open: this.#connections.size,
+				max: this.#options.max,
+				leased: this.#leased(),
+				opening: this.#opening,
+			},
+		);
+	}
+
+	/**
+	 * Ends the congestion, if any, as the queue has emptied (the queue calls this), and logs that
+	 * if the congestion was logged: with how the queue emptied, as only "served" means that the
+	 * pool kept up again.
+	 * @param how - how the queue emptied
+	 */
+	#queue_emptied(how: Emptied) {
+		if (this.#congestion !== null && this.#congestion.logged !== null) {
+			log.pool.info(
+				how === "served"
+					? "queue for a connection to {target} empty again after {secs} s"
+					: how === "taken"
+						? "queue for a connection to {target} empty after {secs} s, its requests rejected"
+						: "queue for a connection to {target} empty after {secs} s, its last request timed out or cancelled",
+				{ target: this.#where, secs: tenths(this.#timers.now() - this.#congestion.since) },
+			);
+		}
+		this.#congestion = null;
+	}
+
+	/**
+	 * Starts the watchdog, unless it runs: every `watch_every`, while connections are open or
+	 * opening, requests wait, or throttled counts wait to be reported, it checks for congestion
+	 * (#congested()), for unfinished queries (each connection's unanswered()), for an end() that
+	 * does not finish, and reports the counts. The timer keeps no process alive.
+	 */
+	#watch() {
+		if (this.#watchdog !== null) {
+			return;
+		}
+		this.#watchdog = this.#timers.setTimeout(() => this.#tick(), watch_every);
+		if (typeof this.#watchdog.unref === "function") {
+			this.#watchdog.unref();
+		}
+	}
+
+	#tick() {
+		this.#watchdog = null;
+		this.#congested();
+		const t = this.#timers.now();
+		this.#connections.forEach((c) => c.unanswered(t));
+		this.#report_counts(t, false);
+		if (this.#ending && this.#resolve_ending && t - this.#ending_logged >= logged_every_ms) {
+			this.#ending_logged = t;
+			log.pool.warn(
+				"pool for {target} still ending after {secs} s: {connections} connections open ({leased} leased), {inflight} operations in flight, {waiting} requests waiting for a connection",
+				{
+					target: this.#where,
+					secs: tenths(t - this.#ending_since),
+					connections: this.#connections.size,
+					leased: this.#leased(),
+					inflight: this.#inflight(),
+					waiting: this.#waiting.length,
+				},
+			);
+		}
+		if (
+			this.#connections.size ||
+			this.#opening ||
+			this.#waiting.length ||
+			this.#queue_timeouts.pending ||
+			this.#events.trouble.pending
+		) {
+			this.#watch();
+		}
+	}
+
+	#unwatch() {
+		if (this.#watchdog !== null) {
+			this.#timers.clearTimeout(this.#watchdog);
+			this.#watchdog = null;
+		}
 	}
 
 	/**
@@ -594,6 +561,96 @@ export class Pool {
 	 */
 	#has_room(c: Pooled) {
 		return c.inflight < this.#max_inflight && usable(c);
+	}
+
+	/**
+	 * Whether the scheduler should place `job`, rather than leaving it on the connection with the
+	 * fewest exchanges. It should when `job` isn't known to be quick, or when a connection that can
+	 * take `job` has a notable exchange that `job` could wait behind.
+	 *
+	 * Only the connections where #has_room() is true are scanned: any other connection can't take
+	 * `job`, so it can't make `job` wait. The connections skipped this way are also the ones that
+	 * would cost the most to scan: a reserved connection has no limit on its exchanges, and in a
+	 * saturated pool, most connections are full.
+	 *
+	 * @param job - A job that #pick() would pipeline on a busy connection (so it is not a lease and
+	 *   not exclusive). #needed() reads only the estimate in `job.q.cost`.
+	 */
+	#needed(job: QueryJob | DescribeJob) {
+		if (!job.q.cost || job.q.cost.est === undefined || job.q.cost.est >= notable) {
+			return true;
+		}
+
+		for (const c of this.#connections) {
+			if (this.#has_room(c) && c.costly(notable)) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	#soonest(t: number, most: number, heavy: boolean) {
+		let best: Pooled | null = null,
+			value = Infinity,
+			ties = 0;
+
+		for (const c of this.#connections) {
+			const v = this.#has_room(c) && (!heavy || c.costly(slow)) ? c.backlog(t) : Infinity;
+			if (v <= most && v < value) {
+				best = c;
+				value = v;
+				ties = 1;
+			} else if (v <= most && v === value && v !== Infinity && Math.random() * ++ties < 1) {
+				best = c;
+			}
+		}
+
+		return best;
+	}
+
+	#decay(t: number) {
+		const d = Math.exp((this.#work.at - t) / 2000);
+		this.#work.fast *= d;
+		this.#work.slow *= d;
+		this.#work.at = t;
+	}
+
+	#scheduled(job: QueryJob | DescribeJob) {
+		const t = this.#timers.now(),
+			e = job.q.cost ? job.q.cost.est : undefined;
+
+		if (e === undefined || e < slow) {
+			return this.#soonest(t, Infinity, false);
+		}
+
+		let heavy = 0;
+		for (const c of this.#connections) {
+			if (c.inflight && c.costly(slow)) {
+				heavy++;
+			}
+		}
+
+		this.#decay(t);
+		const reserve = Math.max(
+			1,
+			Math.min(
+				Math.ceil((this.#work.fast / 2000) * 1.5) + 1,
+				this.#connections.size - Math.ceil(this.#work.slow / 2000),
+			),
+		);
+		return heavy < this.#connections.size - reserve
+			? this.#soonest(t, Infinity, false)
+			: this.#soonest(t, 2 * e, true) || this.#soonest(t, Infinity, false);
+	}
+
+	#ontimed(sample: number, t: number) {
+		this.#decay(t);
+		if (sample < slow) {
+			this.#work.fast += sample;
+		} else {
+			this.#work.slow += sample;
+		}
 	}
 
 	#pick(job: Job) {
@@ -632,167 +689,21 @@ export class Pool {
 			: best;
 	}
 
-	/**
-	 * Whether the scheduler should place `job`, rather than leaving it on the connection with the
-	 * fewest exchanges. It should when `job` isn't known to be quick, or when a connection that can
-	 * take `job` has a notable exchange that `job` could wait behind.
-	 *
-	 * Only the connections where #has_room() is true are scanned: any other connection can't take
-	 * `job`, so it can't make `job` wait. The connections skipped this way are also the ones that
-	 * would cost the most to scan: a reserved connection has no limit on its exchanges, and in a
-	 * saturated pool, most connections are full.
-	 *
-	 * @param job - A job that #pick() would pipeline on a busy connection (so it is not a lease and
-	 *   not exclusive). #needed() reads only the estimate in `job.q.cost`.
-	 */
-	#needed(job: QueryJob | DescribeJob) {
-		if (!job.q.cost || job.q.cost.est === undefined || job.q.cost.est >= notable) {
-			return true;
-		}
-
-		for (const c of this.#connections) {
-			if (this.#has_room(c) && c.costly(notable)) {
-				return true;
-			}
-		}
-
-		return false;
-	}
-
-	#scheduled(job: QueryJob | DescribeJob) {
-		const t = this.#timers.now(),
-			e = job.q.cost ? job.q.cost.est : undefined;
-
-		if (e === undefined || e < slow) {
-			return this.#soonest(t, Infinity, false);
-		}
-
-		let heavy = 0;
-		for (const c of this.#connections) {
-			if (c.inflight && c.costly(slow)) {
-				heavy++;
-			}
-		}
-
-		this.#decay(t);
-		const reserve = Math.max(
-			1,
-			Math.min(
-				Math.ceil((this.#work.fast / 2000) * 1.5) + 1,
-				this.#connections.size - Math.ceil(this.#work.slow / 2000),
-			),
-		);
-		return heavy < this.#connections.size - reserve
-			? this.#soonest(t, Infinity, false)
-			: this.#soonest(t, 2 * e, true) || this.#soonest(t, Infinity, false);
-	}
-
-	#soonest(t: number, most: number, heavy: boolean) {
-		let best: Pooled | null = null,
-			value = Infinity,
-			ties = 0;
-
-		for (const c of this.#connections) {
-			const v = this.#has_room(c) && (!heavy || c.costly(slow)) ? c.backlog(t) : Infinity;
-			if (v <= most && v < value) {
-				best = c;
-				value = v;
-				ties = 1;
-			} else if (v <= most && v === value && v !== Infinity && Math.random() * ++ties < 1) {
-				best = c;
-			}
-		}
-
-		return best;
-	}
-
-	#ontimed(sample: number, t: number) {
-		this.#decay(t);
-		if (sample < slow) {
-			this.#work.fast += sample;
-		} else {
-			this.#work.slow += sample;
-		}
-	}
-
-	#decay(t: number) {
-		const d = Math.exp((this.#work.at - t) / 2000);
-		this.#work.fast *= d;
-		this.#work.slow *= d;
-		this.#work.at = t;
-	}
-
-	#grow() {
-		if (this.#ending && this.#waiting.length === 0) {
-			return;
-		}
-
-		if (this.#outage !== null) {
-			const current = this.#outage;
-			if (
-				this.#opening ||
-				!this.#waiting.length ||
-				current.timer ||
-				[...this.#connections].some((x) => x.loading)
-			) {
-				return;
-			}
-			const remaining = current.next_attempt - this.#timers.now();
-			if (remaining > 0) {
-				current.timer = this.#timers.setTimeout(() => {
-					current.timer = null;
-					this.#grow();
-				}, remaining);
-			} else {
-				this.#connect();
-			}
-			return;
-		}
-
-		let loading = 0;
-		for (const c of this.#connections) {
-			if (c.loading) {
-				loading++;
-			}
-		}
-
-		const wanted = Math.max(
-			Math.min(
-				this.#waiting.length - this.#opening - loading,
-				this.#options.max - this.#connections.size - this.#opening,
-			),
-			this.#used && !this.#ending
-				? Math.min(this.#options.min, this.#options.max) - this.#connections.size - this.#opening
-				: 0,
-		);
-
-		for (let i = 0; i < wanted; i++) {
-			this.#connect();
-		}
-	}
-
-	#connect() {
-		this.#opening++;
-		if (this.#outage !== null) {
-			this.#outage.retrying = true;
-		}
-		this.#watch();
-		(this.#options.open || startup)(
-			this.#options,
-			this.#signal,
-			this.#replacing.length ? this.#replacing.shift() : 0,
-		).then(
-			(ready) => this.#opened(ready),
-			(error: Failure) => this.#failed(error),
-		);
-	}
-
 	/** Cancels the timer of the outage's next attempt to connect, if one is scheduled */
 	#unschedule() {
 		if (this.#outage !== null && this.#outage.timer !== null) {
 			this.#timers.clearTimeout(this.#outage.timer);
 			this.#outage.timer = null;
 		}
+	}
+
+	#stuck() {
+		for (const c of this.#connections) {
+			if (!c.lease) {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	/**
@@ -818,187 +729,10 @@ export class Pool {
 		return null;
 	}
 
-	#stuck() {
-		for (const c of this.#connections) {
-			if (!c.lease) {
-				return false;
-			}
-		}
-		return true;
-	}
-
-	#opened(ready: Ready) {
-		this.#opening--;
-
-		if (this.#signal.aborted || (this.#ending && this.#waiting.length === 0)) {
-			ready.socket.destroy();
-			return this.#finishing();
-		}
-
-		const c: Pooled = Object.assign(new Connection(ready, this.#options, this.#events), {
-			index: ready.index || 0,
-			loading: false,
-			idle_since: 0,
-			idle_timer: null,
-			life_timer: null,
-			releasing: null,
-			retiring: null,
-			retired: [],
-		});
-		this.#connections.add(c);
-		this.#lifetime(c);
-		log_at(
-			log.pool,
-			ready.elapsed >= slow_query_ms
-				? "warning"
-				: !this.#ever || this.#outage || this.#reconnect
-					? "info"
-					: "debug",
-			this.#outage
-				? "connected to {target} in {ms} ms, after {retries} failed attempts in a row spanning {down} s" +
-						(this.#outage.rejected ? " ({rejected} requests rejected meanwhile)" : "") +
-						": connection {id}, backend pid {pid}, tls {tls}, auth {auth}"
-				: "connected to {target} in {ms} ms: connection {id}, backend pid {pid}, tls {tls}, auth {auth}",
-			{
-				target: target(this.#options, c.host, c.port),
-				retries: this.#outage ? this.#outage.attempts : 0,
-				down: tenths(this.#outage ? this.#timers.now() - this.#outage.since : 0),
-				rejected: this.#outage ? this.#outage.rejected : 0,
-				ms: Math.round(ready.elapsed),
-				id: c.id,
-				pid: ready.backend ? ready.backend.pid : null,
-				tls: ready.tls,
-				auth: ready.auth,
-			},
-		);
-		this.#ever = true;
-		this.#reconnect = false;
-		this.#watch();
-		this.#event("open", c);
-		if (this.#types_loaded || this.#types_loading) {
-			c.loading = !this.#types_loaded;
-		} else {
-			this.#load_types(c);
-		}
-		if (!c.loading) {
-			this.#recovered();
-		}
-		this.#drain();
-		this.#idle(c);
-	}
-
 	/** Ends the outage, if any: a connection can take queries again */
 	#recovered() {
 		this.#unschedule();
 		this.#outage = null;
-	}
-
-	#retype() {
-		if (!this.#types_error) {
-			return null;
-		}
-
-		if (this.#timers.now() - this.#types_failed < 1000) {
-			return copy_error(this.#types_error);
-		}
-
-		this.#types_error = null;
-		this.#connections.forEach((x) => (x.loading = true));
-		const first_open = [...this.#connections].find((x) => !x.closed);
-		if (first_open) {
-			this.#load_types(first_open);
-		}
-		return null;
-	}
-
-	/**
-	 * Loads the pool's types on connection `c`, then lets the connections go on: the waiting
-	 * queries run, or, if a type does not exist, are rejected, and each connection that waited
-	 * for the types and is left with nothing to do settles into idleness, or closes if the pool
-	 * is ending.
-	 * @param c - an open connection
-	 */
-	#load_types(c: Pooled) {
-		this.#hold(c);
-		this.#types_loading = true;
-		c.loading = true;
-		void this.#types
-			.load(
-				(text) =>
-					new Promise<Record<string, any>[]>((resolve, fail) => {
-						const q = new Query(
-							[text],
-							[],
-							Object.assign(() => {}, { options: this.#options }),
-							{ simple: true },
-						);
-						q.executed = true;
-						q.then(resolve, fail);
-						c.simple(q, text);
-					}),
-			)
-			.then(
-				() => {
-					this.#types_loaded = true;
-				},
-				(error: Failure) => {
-					if (answered(error)) {
-						// The server answered a lookup with an error: the pool goes on as if loaded
-						this.#types_loaded = true;
-						log.pool.error(
-							"fetching types from {target} failed, and is not retried; this pool may return values of domains and of custom types as text: {reason}",
-							{ target: this.#where, reason: reason(error), error },
-						);
-					} else if (error && error.code === "TYPE_NOT_FOUND") {
-						this.#types_error = error;
-						this.#types_failed = this.#timers.now();
-						log.pool.warn(
-							"custom types missing on {target}; requests fail until they are found (looked up again by the first request after 1 s): {reason}",
-							{ target: this.#where, reason: reason(error), error },
-						);
-					}
-					// Otherwise the load did not finish (`c` closed, say): another connection tries below
-				},
-			)
-			.then(() => {
-				this.#types_loading = false;
-				const waited = [...this.#connections].filter((x) => x.loading);
-				this.#connections.forEach((x) => (x.loading = !this.#types_loaded && !this.#types_error));
-				if (this.#types_loaded || this.#types_error) {
-					this.#recovered();
-				}
-				if (this.#types_error) {
-					for (const job of this.#waiting.take()) {
-						this.#reject(job, copy_error(this.#types_error));
-					}
-				} else if (!this.#types_loaded) {
-					const other = [...this.#connections].find((x) => !x.closed);
-					if (other) {
-						this.#load_types(other);
-					}
-				}
-				this.#drain();
-				if (this.#ending && this.#waiting.length === 0) {
-					this.#finishing();
-				}
-				for (const x of waited) {
-					this.#idle(x);
-				}
-			});
-	}
-
-	#failed(error: Failure) {
-		this.#opening--;
-		if (this.#signal.aborted) {
-			return this.#finishing();
-		}
-
-		this.#attempted(error);
-		if (this.#ending) {
-			this.#finishing();
-		} else {
-			this.#grow();
-		}
 	}
 
 	/**
@@ -1080,15 +814,6 @@ export class Pool {
 		}
 	}
 
-	#reject(job: Job, error: Error) {
-		this.#started(job);
-		if (job.kind === "lease") {
-			job.reject(error);
-		} else {
-			job.q.reject(query_error(error, job.q, this.#options.debug));
-		}
-	}
-
 	/**
 	 * Starts connection `c`'s `max_lifetime` timer, if `max_lifetime` is set: when the timer
 	 * fires, `c` closes as soon as it has no lease and nothing in flight.
@@ -1115,240 +840,29 @@ export class Pool {
 	}
 
 	/**
-	 * Publishes a message on the pool channel, if anyone listens to it.
-	 * @param name - the event
-	 * @param c - the connection that the event is about, or null
-	 * @param extra - more fields for the message
+	 * Closes connection `c` when its idle timer fires, if `c` has been idle for `idle_timeout`
+	 * and the pool has more than `min` connections; if `c` became idle again after the timer was
+	 * set, waits the rest of the timeout first. A connection that is busy, leased or waiting for
+	 * the pool's types is left alone: it gets a new timer when it next settles into idleness.
+	 * @param c - the connection whose idle timer fired
+	 * @param timeout - `idle_timeout`, in seconds
 	 */
-	#event(name: string, c: Pooled | null, extra?: Record<string, unknown>) {
-		const channel = channels.pool;
-		if (!channel || !listened(channel)) {
+	#idled(c: Pooled, timeout: number) {
+		c.idle_timer = null;
+		if (c.inflight || c.lease || c.closed || c.loading) {
 			return;
 		}
 
-		channel.publish({
-			event: name,
-			connection: c ? c.id : null,
-			host: c ? c.host : null,
-			port: c ? c.port : null,
-			database: this.#options.database,
-			stats: this.stats,
-			...extra,
-		});
-	}
-
-	/**
-	 * Logs that requests wait for a connection, once the queue has been non-empty for
-	 * `congested_after` without a break, and again every `logged_every_ms` while it stays so; the
-	 * queue's emptying ends the congestion (see #queue_emptied()). The line gives the counts that
-	 * tell a pool too small for its load, or a server too slow, from one that cannot connect.
-	 * #drain() and #tick() call this, so the first line comes between `congested_after` and a
-	 * watchdog period after the first wait.
-	 */
-	#congested() {
-		const t = this.#timers.now();
-		if (this.#waiting.length === 0) {
+		if (this.#connections.size <= this.#options.min) {
 			return;
 		}
 
-		if (this.#congestion === null) {
-			this.#congestion = { since: t, logged: null };
-			return;
-		}
-		if (
-			t - this.#congestion.since < congested_after ||
-			(this.#congestion.logged !== null && t - this.#congestion.logged < logged_every_ms)
-		) {
-			return;
-		}
-
-		this.#congestion.logged = t;
-		const oldest = this.#waiting.peek();
-		log.pool.warn(
-			"queue for a connection to {target} not empty for {secs} s: {waiting} requests waiting, the oldest for {oldest} s; {open} of {max} connections open ({leased} leased), {opening} opening",
-			{
-				target: this.#where,
-				secs: tenths(t - this.#congestion.since),
-				waiting: this.#waiting.length,
-				oldest: tenths(oldest === undefined ? 0 : t - oldest.since),
-				open: this.#connections.size,
-				max: this.#options.max,
-				leased: this.#leased(),
-				opening: this.#opening,
-			},
-		);
-	}
-
-	/**
-	 * Ends the congestion, if any, as the queue has emptied (the queue calls this), and logs that
-	 * if the congestion was logged: with how the queue emptied, as only "served" means that the
-	 * pool kept up again.
-	 * @param how - how the queue emptied
-	 */
-	#queue_emptied(how: Emptied) {
-		if (this.#congestion !== null && this.#congestion.logged !== null) {
-			log.pool.info(
-				how === "served"
-					? "queue for a connection to {target} empty again after {secs} s"
-					: how === "taken"
-						? "queue for a connection to {target} empty after {secs} s, its requests rejected"
-						: "queue for a connection to {target} empty after {secs} s, its last request timed out or cancelled",
-				{ target: this.#where, secs: tenths(this.#timers.now() - this.#congestion.since) },
-			);
-		}
-		this.#congestion = null;
-	}
-
-	/**
-	 * Counts a wait for a connection that timed out, and logs it: at once, or, within
-	 * `logged_every_ms` of the last such line, with the ones that came since (see Throttle).
-	 * @param job - the request that timed out
-	 */
-	#timed_out(job: Job) {
-		const x = this.#queue_timeouts.hit(this.#timers.now());
-		if (x === null) {
-			return;
-		}
-		this.#log_timeouts(x, job.kind === "lease" ? lease_name(job.lease) : "a query");
-	}
-
-	/**
-	 * Logs waits for a connection that timed out.
-	 * @param x - what the throttle reports: how many, in the last how many seconds
-	 * @param kind - for the line of one request's own: what it was (`a query`, `sql.begin()` or
-	 *   `sql.reserve()`); undefined for a flush, whose requests may be seconds old
-	 */
-	#log_timeouts(x: { count: number; since: number }, kind?: string) {
-		if (kind !== undefined) {
-			log.pool.warn(
-				"{kind} waited {queue_timeout} s for a connection to {target} and was rejected with QUEUE_TIMEOUT",
-				{ kind, queue_timeout: this.#options.queue_timeout, target: this.#where },
-			);
-		} else if (x.count === 1) {
-			log.pool.warn(
-				"one more request for a connection to {target} timed out in the last {since} s (queue_timeout {queue_timeout} s) and was rejected with QUEUE_TIMEOUT",
-				{ since: x.since, queue_timeout: this.#options.queue_timeout, target: this.#where },
-			);
+		const left = timeout * 1000 - (this.#timers.now() - c.idle_since);
+		if (left >= 1) {
+			c.idle_timer = this.#unref(this.#timers.setTimeout(() => this.#idled(c, timeout), left));
 		} else {
-			log.pool.warn(
-				"{count} requests for a connection to {target} timed out in the last {since} s (queue_timeout {queue_timeout} s) and were rejected with QUEUE_TIMEOUT",
-				{
-					count: x.count,
-					since: x.since,
-					queue_timeout: this.#options.queue_timeout,
-					target: this.#where,
-				},
-			);
+			void c.close("idle for " + timeout + " s");
 		}
-	}
-
-	/**
-	 * Starts the watchdog, unless it runs: every `watch_every`, while connections are open or
-	 * opening, requests wait, or throttled counts wait to be reported, it checks for congestion
-	 * (#congested()), for unfinished queries (each connection's unanswered()), for an end() that
-	 * does not finish, and reports the counts. The timer keeps no process alive.
-	 */
-	#watch() {
-		if (this.#watchdog !== null) {
-			return;
-		}
-		this.#watchdog = this.#timers.setTimeout(() => this.#tick(), watch_every);
-		if (typeof this.#watchdog.unref === "function") {
-			this.#watchdog.unref();
-		}
-	}
-
-	#tick() {
-		this.#watchdog = null;
-		this.#congested();
-		const t = this.#timers.now();
-		this.#connections.forEach((c) => c.unanswered(t));
-		this.#report_counts(t, false);
-		if (this.#ending && this.#resolve_ending && t - this.#ending_logged >= logged_every_ms) {
-			this.#ending_logged = t;
-			log.pool.warn(
-				"pool for {target} still ending after {secs} s: {connections} connections open ({leased} leased), {inflight} operations in flight, {waiting} requests waiting for a connection",
-				{
-					target: this.#where,
-					secs: tenths(t - this.#ending_since),
-					connections: this.#connections.size,
-					leased: this.#leased(),
-					inflight: this.#inflight(),
-					waiting: this.#waiting.length,
-				},
-			);
-		}
-		if (
-			this.#connections.size ||
-			this.#opening ||
-			this.#waiting.length ||
-			this.#queue_timeouts.pending ||
-			this.#events.trouble.pending
-		) {
-			this.#watch();
-		}
-	}
-
-	/**
-	 * Logs the throttled counts that are due (see Throttle.flush()), or, at the pool's end, all of
-	 * them (Throttle.drain()), as no line would come for them after it.
-	 * @param t - now
-	 * @param final - whether the pool ends
-	 */
-	#report_counts(t: number, final: boolean) {
-		const timeouts = final ? this.#queue_timeouts.drain(t) : this.#queue_timeouts.flush(t);
-		if (timeouts !== null) {
-			this.#log_timeouts(timeouts);
-		}
-		const trouble = final ? this.#events.trouble.drain(t) : this.#events.trouble.flush(t);
-		if (trouble !== null) {
-			log.connection.error(
-				trouble.count === 1
-					? "one more server error about the server's own trouble (SQLSTATE class 53, 58 or XX) came from {target} in the last {since} s"
-					: "{count} more server errors about the server's own trouble (SQLSTATE classes 53, 58 and XX) came from {target} in the last {since} s",
-				{ count: trouble.count, target: this.#where, since: trouble.since },
-			);
-		}
-	}
-
-	#unwatch() {
-		if (this.#watchdog !== null) {
-			this.#timers.clearTimeout(this.#watchdog);
-			this.#watchdog = null;
-		}
-	}
-
-	/** @returns how many exchanges the connections have in flight, in all */
-	#inflight() {
-		let n = 0;
-		this.#connections.forEach((c) => (n += c.inflight));
-		return n;
-	}
-
-	/** @returns how many connections are leased */
-	#leased() {
-		let n = 0;
-		this.#connections.forEach((c) => (n += c.lease ? 1 : 0));
-		return n;
-	}
-
-	/**
-	 * Logs that connection `c` still has a transaction block open after its lease released it, and
-	 * closes it, as the pool cannot reuse it.
-	 * @param kind - the lease's kind: "transaction" (sql.begin()) or "reserve" (sql.reserve())
-	 */
-	#released_open(c: Pooled, kind: string) {
-		log.pool.warn(
-			"{lease} released connection {id} to {target} inside {state}; closing it instead of reusing it",
-			{
-				lease: lease_name(kind),
-				id: c.id,
-				target: target(this.#options, c.host, c.port),
-				state:
-					c.status === "E" ? "a failed transaction (status E)" : "an open transaction (status T)",
-			},
-		);
-		void c.close("released inside a transaction");
 	}
 
 	/**
@@ -1386,10 +900,23 @@ export class Pool {
 		}
 	}
 
-	#hold(c: Pooled) {
-		if (this.#options.unref_sockets) {
-			c.ref();
-		}
+	/**
+	 * Logs that connection `c` still has a transaction block open after its lease released it, and
+	 * closes it, as the pool cannot reuse it.
+	 * @param kind - the lease's kind: "transaction" (sql.begin()) or "reserve" (sql.reserve())
+	 */
+	#released_open(c: Pooled, kind: string) {
+		log.pool.warn(
+			"{lease} released connection {id} to {target} inside {state}; closing it instead of reusing it",
+			{
+				lease: lease_name(kind),
+				id: c.id,
+				target: target(this.#options, c.host, c.port),
+				state:
+					c.status === "E" ? "a failed transaction (status E)" : "an open transaction (status T)",
+			},
+		);
+		void c.close("released inside a transaction");
 	}
 
 	/**
@@ -1412,37 +939,640 @@ export class Pool {
 		return c.close(why);
 	}
 
-	#unref<T extends { unref?: () => unknown } | null | undefined>(timer: T): T {
-		if (this.#options.unref_sockets && timer && typeof timer.unref === "function") {
-			timer.unref();
+	#finishing() {
+		if (!this.#resolve_ending) {
+			return;
 		}
-		return timer;
+
+		if (this.#waiting.length === 0) {
+			for (const c of this.#connections) {
+				if (c.inflight === 0 && !c.lease) {
+					void this.#close_awaited(c, "sql.end() called");
+				}
+			}
+		}
+
+		if (this.#connections.size === 0 && this.#opening === 0 && this.#waiting.length) {
+			log.pool.warn(
+				"pool for {target} is ending with no connection left; rejecting the {waiting} requests waiting for one (CONNECTION_ENDED)",
+				{ target: this.#where, waiting: this.#waiting.length },
+			);
+			for (const job of this.#waiting.take()) {
+				this.#reject(
+					job,
+					Errors.connection(
+						"CONNECTION_ENDED",
+						this.#options,
+						this.#options.host[0],
+						this.#options.port[0],
+					),
+				);
+			}
+		}
+
+		if (
+			this.#connections.size === 0 &&
+			(this.#opening === 0 || this.#signal.aborted) &&
+			this.#waiting.length === 0
+		) {
+			if (this.#end_timer) {
+				this.#timers.clearTimeout(this.#end_timer);
+			}
+			this.#unschedule();
+			const resolve = this.#resolve_ending;
+			this.#resolve_ending = null;
+			this.#report_counts(this.#timers.now(), true);
+			this.#unwatch();
+			log.pool.debug("pool for {target} ended", { target: this.#where });
+			resolve();
+		}
+	}
+
+	#connect() {
+		this.#opening++;
+		if (this.#outage !== null) {
+			this.#outage.retrying = true;
+		}
+		this.#watch();
+		(this.#options.open || startup)(
+			this.#options,
+			this.#signal,
+			this.#replacing.length ? this.#replacing.shift() : 0,
+		).then(
+			(ready) => this.#opened(ready),
+			(error: Failure) => this.#failed(error),
+		);
+	}
+
+	#grow() {
+		if (this.#ending && this.#waiting.length === 0) {
+			return;
+		}
+
+		if (this.#outage !== null) {
+			const current = this.#outage;
+			if (
+				this.#opening ||
+				!this.#waiting.length ||
+				current.timer ||
+				[...this.#connections].some((x) => x.loading)
+			) {
+				return;
+			}
+			const remaining = current.next_attempt - this.#timers.now();
+			if (remaining > 0) {
+				current.timer = this.#timers.setTimeout(() => {
+					current.timer = null;
+					this.#grow();
+				}, remaining);
+			} else {
+				this.#connect();
+			}
+			return;
+		}
+
+		let loading = 0;
+		for (const c of this.#connections) {
+			if (c.loading) {
+				loading++;
+			}
+		}
+
+		const wanted = Math.max(
+			Math.min(
+				this.#waiting.length - this.#opening - loading,
+				this.#options.max - this.#connections.size - this.#opening,
+			),
+			this.#used && !this.#ending
+				? Math.min(this.#options.min, this.#options.max) - this.#connections.size - this.#opening
+				: 0,
+		);
+
+		for (let i = 0; i < wanted; i++) {
+			this.#connect();
+		}
+	}
+
+	#run(c: Pooled, job: Waiting & (QueryJob | DescribeJob)) {
+		this.#started(job);
+		// A cancel() that came after the job left the queue, from code that ran meanwhile (such as a
+		// log sink of the queue's emptying), found the query in neither the queue nor a connection
+		if (job.q.cancelled) {
+			job.q.reject(query_error(Errors.canceled(), job.q, this.#options.debug));
+			return;
+		}
+		this.#hold(c);
+
+		if (job.kind === "describe") {
+			job.run(c);
+			return;
+		}
+
+		job.q.connection = c;
+		// Here, not as the query is placed, so that a signal given while it waited counts, and so
+		// does what the scheduler learned meanwhile
+		if (lonely(job.q)) {
+			job.q.alone = true;
+		}
+		if (job.simple !== null) {
+			c.simple(job.q, job.simple);
+		} else {
+			c.send(job.q);
+		}
+		if (job.q.onwrite) {
+			job.q.onwrite();
+		}
 	}
 
 	/**
-	 * Closes connection `c` when its idle timer fires, if `c` has been idle for `idle_timeout`
-	 * and the pool has more than `min` connections; if `c` became idle again after the timer was
-	 * set, waits the rest of the timeout first. A connection that is busy, leased or waiting for
-	 * the pool's types is left alone: it gets a new timer when it next settles into idleness.
-	 * @param c - the connection whose idle timer fired
-	 * @param timeout - `idle_timeout`, in seconds
+	 * @returns whether `job`, a query or a describe that can't go now, must fail with
+	 *   COPY_IN_PROGRESS: every connection is in a COPY that takes data from a stream, and the pool
+	 *   can't open another, nor is it opening one, which the job could wait for
 	 */
-	#idled(c: Pooled, timeout: number) {
-		c.idle_timer = null;
-		if (c.inflight || c.lease || c.closed || c.loading) {
-			return;
+	#copying(job: Job) {
+		if (job.kind === "lease" || this.#opening > 0 || this.#connections.size < this.#options.max) {
+			return false;
 		}
 
-		if (this.#connections.size <= this.#options.min) {
-			return;
+		for (const c of this.#connections) {
+			if (!c.copying) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * Leases connection `c` to `job`, and resolves the job's promise with the lease.
+	 * @returns the lease (whose type is `Lease`)
+	 */
+	#grant(c: Pooled, job: Waiting & LeaseJob) {
+		this.#started(job);
+		this.#hold(c);
+		if (c.idle_timer) {
+			this.#timers.clearTimeout(c.idle_timer);
+			c.idle_timer = null;
+		}
+		let chain = Promise.resolve(),
+			released = false,
+			lost: (error: Error) => void;
+
+		const closed = new Promise<never>((_, fail) => (lost = fail));
+		closed.catch(() => {});
+
+		const x: Lease = {
+			kind: job.lease,
+			error: null,
+			connection: c,
+			closed,
+			get released() {
+				return released;
+			},
+			send: (q) => {
+				if (c.closed) {
+					q.reject(query_error(copy_error(c.closed), q, this.#options.debug));
+					return;
+				}
+
+				if (released) {
+					q.reject(query_error(ended(x), q, this.#options.debug));
+					return;
+				}
+
+				chain = chain.then(
+					() =>
+						new Promise((resolve) => {
+							q.onwrite = resolve;
+							q.then(resolve, resolve);
+							this.query(q, x);
+						}),
+				);
+			},
+			release: () => {
+				if (released) {
+					return;
+				}
+				released = true;
+				if (c.lease === x) {
+					c.lease = null;
+				}
+				// Before the event, whose subscribers may make the pool place a query: until the lease's
+				// queries have ended, and its transaction too, the connection must not take one (see
+				// usable() and #onready())
+				if (!c.closed) {
+					c.releasing = x.kind;
+				}
+				this.#event("release", c, { kind: job.kind });
+				if (c.closed) {
+					return;
+				}
+				this.#onready(c);
+			},
+			onclose: (error) => {
+				x.error = error;
+				lost(error);
+			},
+		};
+
+		c.lease = x;
+		this.#event("lease", c, {
+			kind: job.lease,
+			waited: job.queued ? this.#timers.now() - job.queued : 0,
+		});
+		job.resolve(x);
+		return x;
+	}
+
+	#drain() {
+		for (let job = this.#waiting.peek(); job !== undefined; job = this.#waiting.peek()) {
+			const c = this.#pick(job);
+
+			if (!c && !this.#copying(job)) {
+				break;
+			}
+
+			if (!c) {
+				this.#waiting.remove((x) => x === job);
+				this.#reject(
+					job,
+					Errors.generic("COPY_IN_PROGRESS", "You cannot execute queries during copy"),
+				);
+				continue;
+			}
+			this.#waiting.shift();
+			if (job.kind === "lease") {
+				this.#grant(c, job);
+			} else {
+				this.#run(c, job);
+			}
+		}
+		if (this.#waiting.length) {
+			this.#event("wait", null, { waiting: this.#waiting.length });
+		}
+		this.#congested();
+		this.#grow();
+	}
+
+	/**
+	 * Loads the pool's types on connection `c`, then lets the connections go on: the waiting
+	 * queries run, or, if a type does not exist, are rejected, and each connection that waited
+	 * for the types and is left with nothing to do settles into idleness, or closes if the pool
+	 * is ending.
+	 * @param c - an open connection
+	 */
+	#load_types(c: Pooled) {
+		this.#hold(c);
+		this.#types_loading = true;
+		c.loading = true;
+		void this.#types
+			.load(
+				(text) =>
+					new Promise<Record<string, any>[]>((resolve, fail) => {
+						const q = new Query(
+							[text],
+							[],
+							Object.assign(() => {}, { options: this.#options }),
+							{ simple: true },
+						);
+						q.executed = true;
+						q.then(resolve, fail);
+						c.simple(q, text);
+					}),
+			)
+			.then(
+				() => {
+					this.#types_loaded = true;
+				},
+				(error: Failure) => {
+					if (answered(error)) {
+						// The server answered a lookup with an error: the pool goes on as if loaded
+						this.#types_loaded = true;
+						log.pool.error(
+							"fetching types from {target} failed, and is not retried; this pool may return values of domains and of custom types as text: {reason}",
+							{ target: this.#where, reason: reason(error), error },
+						);
+					} else if (error && error.code === "TYPE_NOT_FOUND") {
+						this.#types_error = error;
+						this.#types_failed = this.#timers.now();
+						log.pool.warn(
+							"custom types missing on {target}; requests fail until they are found (looked up again by the first request after 1 s): {reason}",
+							{ target: this.#where, reason: reason(error), error },
+						);
+					}
+					// Otherwise the load did not finish (`c` closed, say): another connection tries below
+				},
+			)
+			.then(() => {
+				this.#types_loading = false;
+				const waited = [...this.#connections].filter((x) => x.loading);
+				this.#connections.forEach((x) => (x.loading = !this.#types_loaded && !this.#types_error));
+				if (this.#types_loaded || this.#types_error) {
+					this.#recovered();
+				}
+				if (this.#types_error) {
+					for (const job of this.#waiting.take()) {
+						this.#reject(job, copy_error(this.#types_error));
+					}
+				} else if (!this.#types_loaded) {
+					const other = [...this.#connections].find((x) => !x.closed);
+					if (other) {
+						this.#load_types(other);
+					}
+				}
+				this.#drain();
+				if (this.#ending && this.#waiting.length === 0) {
+					this.#finishing();
+				}
+				for (const x of waited) {
+					this.#idle(x);
+				}
+			});
+	}
+
+	#opened(ready: Ready) {
+		this.#opening--;
+
+		if (this.#signal.aborted || (this.#ending && this.#waiting.length === 0)) {
+			ready.socket.destroy();
+			return this.#finishing();
 		}
 
-		const left = timeout * 1000 - (this.#timers.now() - c.idle_since);
-		if (left >= 1) {
-			c.idle_timer = this.#unref(this.#timers.setTimeout(() => this.#idled(c, timeout), left));
+		const c: Pooled = Object.assign(new Connection(ready, this.#options, this.#events), {
+			index: ready.index || 0,
+			loading: false,
+			idle_since: 0,
+			idle_timer: null,
+			life_timer: null,
+			releasing: null,
+			retiring: null,
+			retired: [],
+		});
+		this.#connections.add(c);
+		this.#lifetime(c);
+		log_at(
+			log.pool,
+			ready.elapsed >= slow_query_ms
+				? "warning"
+				: !this.#ever || this.#outage || this.#reconnect
+					? "info"
+					: "debug",
+			this.#outage
+				? "connected to {target} in {ms} ms, after {retries} failed attempts in a row spanning {down} s" +
+						(this.#outage.rejected ? " ({rejected} requests rejected meanwhile)" : "") +
+						": connection {id}, backend pid {pid}, tls {tls}, auth {auth}"
+				: "connected to {target} in {ms} ms: connection {id}, backend pid {pid}, tls {tls}, auth {auth}",
+			{
+				target: target(this.#options, c.host, c.port),
+				retries: this.#outage ? this.#outage.attempts : 0,
+				down: tenths(this.#outage ? this.#timers.now() - this.#outage.since : 0),
+				rejected: this.#outage ? this.#outage.rejected : 0,
+				ms: Math.round(ready.elapsed),
+				id: c.id,
+				pid: ready.backend ? ready.backend.pid : null,
+				tls: ready.tls,
+				auth: ready.auth,
+			},
+		);
+		this.#ever = true;
+		this.#reconnect = false;
+		this.#watch();
+		this.#event("open", c);
+		if (this.#types_loaded || this.#types_loading) {
+			c.loading = !this.#types_loaded;
 		} else {
-			void c.close("idle for " + timeout + " s");
+			this.#load_types(c);
 		}
+		if (!c.loading) {
+			this.#recovered();
+		}
+		this.#drain();
+		this.#idle(c);
+	}
+
+	#failed(error: Failure) {
+		this.#opening--;
+		if (this.#signal.aborted) {
+			return this.#finishing();
+		}
+
+		this.#attempted(error);
+		if (this.#ending) {
+			this.#finishing();
+		} else {
+			this.#grow();
+		}
+	}
+
+	#retype() {
+		if (!this.#types_error) {
+			return null;
+		}
+
+		if (this.#timers.now() - this.#types_failed < 1000) {
+			return copy_error(this.#types_error);
+		}
+
+		this.#types_error = null;
+		this.#connections.forEach((x) => (x.loading = true));
+		const first_open = [...this.#connections].find((x) => !x.closed);
+		if (first_open) {
+			this.#load_types(first_open);
+		}
+		return null;
+	}
+
+	#wait(job: Job) {
+		job.since = this.#timers.now();
+		this.#watch();
+		if (!this.#options.queue_timeout) {
+			return job;
+		}
+
+		job.timer = this.#timers.setTimeout(() => {
+			job.timer = null;
+			if (this.#waiting.remove((x) => x === job)) {
+				this.#timed_out(job);
+				this.#reject(
+					job,
+					Errors.generic(
+						"QUEUE_TIMEOUT",
+						"Waited more than " + this.#options.queue_timeout + " seconds for a connection",
+					),
+				);
+				// The jobs that waited behind it, say behind a job that needs an idle connection, may
+				// go now
+				this.#drain();
+			}
+		}, this.#options.queue_timeout * 1000);
+		if (typeof job.timer.unref === "function") {
+			job.timer.unref();
+		}
+		return job;
+	}
+
+	#place(job: Waiting & (QueryJob | DescribeJob), lease?: Lease) {
+		this.#used = true;
+		const missing = !lease && this.#retype();
+
+		if (missing) {
+			this.#reject(job, missing);
+			return;
+		}
+
+		if (job.q.cancelled) {
+			job.q.reject(query_error(Errors.canceled(), job.q, this.#options.debug));
+			return;
+		}
+
+		if (lease) {
+			if (lease.connection.closed) {
+				job.q.reject(query_error(copy_error(lease.connection.closed), job.q, this.#options.debug));
+			} else if (lease.released) {
+				job.q.reject(query_error(ended(lease), job.q, this.#options.debug));
+			} else {
+				this.#run(lease.connection, job);
+			}
+			return;
+		}
+
+		if (this.#signal.aborted) {
+			this.#reject(
+				job,
+				Errors.connection(
+					"CONNECTION_DESTROYED",
+					this.#options,
+					this.#options.host[0],
+					this.#options.port[0],
+				),
+			);
+			return;
+		}
+
+		const failing = this.#fail_fast();
+		if (failing) {
+			this.#reject(job, copy_error(failing.error));
+			return;
+		}
+
+		const c = this.#waiting.length === 0 && this.#pick(job);
+		if (c) {
+			this.#run(c, job);
+			return;
+		}
+
+		this.#waiting.push(this.#wait(job));
+		this.#drain();
+	}
+
+	#describe_only(q: Query, built: Built, lease?: Lease) {
+		const start = (c: Pooled) => {
+			q.connection = c;
+			c.describe(built.text, built.oids, () => {
+				q.written = this.#timers.now();
+			}).then(
+				({ params, columns }) =>
+					q.resolve({ string: built.text, types: params, name: "", columns }),
+				(error: Error) => q.reject(query_error(error, q, this.#options.debug)),
+			);
+			if (q.onwrite) {
+				q.onwrite();
+			}
+		};
+		this.#place({ kind: "describe", q, run: start, timer: null, since: 0 }, lease);
+	}
+
+	#unbuilt(q: Query, thrown: unknown, lease?: Lease) {
+		const error = query_error(thrown, q, this.#options.debug);
+		if (!lease || lease.released || lease.connection.closed) {
+			q.reject(error);
+			return;
+		}
+
+		q.connection = lease.connection;
+		lease.connection.local(q, error);
+		if (q.onwrite) {
+			q.onwrite();
+		}
+	}
+
+	/**
+	 * Runs `q`: places it on a connection, or queues it until a connection can take it.
+	 * @param lease - the lease that `q` belongs to, if any; `q` then runs on the lease's connection
+	 */
+	query(q: Query, lease?: Lease) {
+		if (this.#ending && !lease) {
+			q.reject(
+				query_error(
+					Errors.connection(
+						"CONNECTION_ENDED",
+						this.#options,
+						this.#options.host[0],
+						this.#options.port[0],
+					),
+					q,
+					this.#options.debug,
+				),
+			);
+			return;
+		}
+
+		let built: Built;
+		try {
+			built = q.build();
+		} catch (error) {
+			this.#unbuilt(q, error, lease);
+			return;
+		}
+
+		const free = !lease && this.#options.max !== 1;
+
+		if (q.options.simple && !built.values.length) {
+			const known = free || this.#options.scheduler ? this.#statements.known(built.text) : null;
+			if (this.#options.scheduler) {
+				q.cost = known;
+			}
+			q.alone = !!known && free && alone(known);
+			this.#place(
+				{
+					kind: "query",
+					q,
+					simple: built.text,
+					statement: null,
+					exclusive: q.streaming || q.alone,
+					timer: null,
+					since: 0,
+				},
+				lease,
+			);
+			return;
+		}
+
+		if (q.only_describe) {
+			this.#describe_only(q, built, lease);
+			return;
+		}
+
+		const statement = this.#statements.get(
+			built,
+			this.#options.prepare && q.options.prepare !== false,
+		);
+		q.wire = { statement, built };
+		if (this.#options.scheduler) {
+			q.cost = statement.cost;
+		}
+		q.alone = free && alone(statement.live ? statement : this.#statements.known(built.text));
+		this.#place(
+			{
+				kind: "query",
+				q,
+				simple: null,
+				statement,
+				exclusive: !!q.cursor_fn || q.streaming || q.alone,
+				timer: null,
+				since: 0,
+			},
+			lease,
+		);
 	}
 
 	#onready(c: Pooled) {
@@ -1623,87 +1753,6 @@ export class Pool {
 	}
 
 	/**
-	 * Leases connection `c` to `job`, and resolves the job's promise with the lease.
-	 * @returns the lease (whose type is `Lease`)
-	 */
-	#grant(c: Pooled, job: Waiting & LeaseJob) {
-		this.#started(job);
-		this.#hold(c);
-		if (c.idle_timer) {
-			this.#timers.clearTimeout(c.idle_timer);
-			c.idle_timer = null;
-		}
-		let chain = Promise.resolve(),
-			released = false,
-			lost: (error: Error) => void;
-
-		const closed = new Promise<never>((_, fail) => (lost = fail));
-		closed.catch(() => {});
-
-		const x: Lease = {
-			kind: job.lease,
-			error: null,
-			connection: c,
-			closed,
-			get released() {
-				return released;
-			},
-			send: (q) => {
-				if (c.closed) {
-					q.reject(query_error(copy_error(c.closed), q, this.#options.debug));
-					return;
-				}
-
-				if (released) {
-					q.reject(query_error(ended(x), q, this.#options.debug));
-					return;
-				}
-
-				chain = chain.then(
-					() =>
-						new Promise((resolve) => {
-							q.onwrite = resolve;
-							q.then(resolve, resolve);
-							this.query(q, x);
-						}),
-				);
-			},
-			release: () => {
-				if (released) {
-					return;
-				}
-				released = true;
-				if (c.lease === x) {
-					c.lease = null;
-				}
-				// Before the event, whose subscribers may make the pool place a query: until the lease's
-				// queries have ended, and its transaction too, the connection must not take one (see
-				// usable() and #onready())
-				if (!c.closed) {
-					c.releasing = x.kind;
-				}
-				this.#event("release", c, { kind: job.kind });
-				if (c.closed) {
-					return;
-				}
-				this.#onready(c);
-			},
-			onclose: (error) => {
-				x.error = error;
-				lost(error);
-			},
-		};
-
-		c.lease = x;
-		this.#event("lease", c, {
-			kind: job.lease,
-			waited: job.queued ? this.#timers.now() - job.queued : 0,
-		});
-		job.resolve(x);
-		return x;
-	}
-
-	/**
 	 * Cancels `q`: rejects it at once if it waits for a connection, and otherwise leaves it to its
 	 * connection's cancel().
 	 * @returns a promise that settles once the cancel request, if one is sent, is done
@@ -1729,6 +1778,44 @@ export class Pool {
 
 		q.cancelled = true;
 		return Promise.resolve();
+	}
+
+	/**
+	 * Destroys every connection and rejects every waiting job: end()'s timeout has elapsed.
+	 * @param timeout - the timeout, in seconds
+	 */
+	#destroy(timeout: number) {
+		this.#end_timer = null;
+		log_at(
+			log.pool,
+			this.#inflight() || this.#waiting.length || this.#leased() ? "warning" : "debug",
+			"pool for {target} did not end within {timeout} s; destroying {connections} connections ({leased} leased), failing {inflight} operations in flight and {waiting} requests waiting for a connection",
+			{
+				target: this.#where,
+				timeout,
+				connections: this.#connections.size,
+				leased: this.#leased(),
+				inflight: this.#inflight(),
+				waiting: this.#waiting.length,
+			},
+		);
+		this.#signal.aborted = true;
+		this.#signal.sockets.forEach((x) => x.destroy());
+		for (const job of this.#waiting.take()) {
+			this.#reject(
+				job,
+				Errors.connection(
+					"CONNECTION_DESTROYED",
+					this.#options,
+					this.#options.host[0],
+					this.#options.port[0],
+				),
+			);
+		}
+		this.#connections.forEach((c) => c.destroy());
+		if (this.#connections.size === 0) {
+			this.#finishing();
+		}
 	}
 
 	/**
@@ -1768,93 +1855,6 @@ export class Pool {
 		});
 
 		return this.#ending;
-	}
-
-	#finishing() {
-		if (!this.#resolve_ending) {
-			return;
-		}
-
-		if (this.#waiting.length === 0) {
-			for (const c of this.#connections) {
-				if (c.inflight === 0 && !c.lease) {
-					void this.#close_awaited(c, "sql.end() called");
-				}
-			}
-		}
-
-		if (this.#connections.size === 0 && this.#opening === 0 && this.#waiting.length) {
-			log.pool.warn(
-				"pool for {target} is ending with no connection left; rejecting the {waiting} requests waiting for one (CONNECTION_ENDED)",
-				{ target: this.#where, waiting: this.#waiting.length },
-			);
-			for (const job of this.#waiting.take()) {
-				this.#reject(
-					job,
-					Errors.connection(
-						"CONNECTION_ENDED",
-						this.#options,
-						this.#options.host[0],
-						this.#options.port[0],
-					),
-				);
-			}
-		}
-
-		if (
-			this.#connections.size === 0 &&
-			(this.#opening === 0 || this.#signal.aborted) &&
-			this.#waiting.length === 0
-		) {
-			if (this.#end_timer) {
-				this.#timers.clearTimeout(this.#end_timer);
-			}
-			this.#unschedule();
-			const resolve = this.#resolve_ending;
-			this.#resolve_ending = null;
-			this.#report_counts(this.#timers.now(), true);
-			this.#unwatch();
-			log.pool.debug("pool for {target} ended", { target: this.#where });
-			resolve();
-		}
-	}
-
-	/**
-	 * Destroys every connection and rejects every waiting job: end()'s timeout has elapsed.
-	 * @param timeout - the timeout, in seconds
-	 */
-	#destroy(timeout: number) {
-		this.#end_timer = null;
-		log_at(
-			log.pool,
-			this.#inflight() || this.#waiting.length || this.#leased() ? "warning" : "debug",
-			"pool for {target} did not end within {timeout} s; destroying {connections} connections ({leased} leased), failing {inflight} operations in flight and {waiting} requests waiting for a connection",
-			{
-				target: this.#where,
-				timeout,
-				connections: this.#connections.size,
-				leased: this.#leased(),
-				inflight: this.#inflight(),
-				waiting: this.#waiting.length,
-			},
-		);
-		this.#signal.aborted = true;
-		this.#signal.sockets.forEach((x) => x.destroy());
-		for (const job of this.#waiting.take()) {
-			this.#reject(
-				job,
-				Errors.connection(
-					"CONNECTION_DESTROYED",
-					this.#options,
-					this.#options.host[0],
-					this.#options.port[0],
-				),
-			);
-		}
-		this.#connections.forEach((c) => c.destroy());
-		if (this.#connections.size === 0) {
-			this.#finishing();
-		}
 	}
 
 	/**
