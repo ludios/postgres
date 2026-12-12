@@ -8,8 +8,9 @@ import type { Query } from "./query.ts";
 import type { Column, Value } from "./protocol.ts";
 import type { Lease, Statement } from "./pool.ts";
 import type postgres from "../types/index.js";
-import type { Options } from "./index.ts";
+import type { Options, Timers } from "./index.ts";
 import type { Ready } from "./startup.ts";
+import type { Socket } from "./socket.ts";
 import type { Built } from "./build.ts";
 import type { Failure } from "./errors.ts";
 import { binary_decoder, text_decoder } from "./types.ts";
@@ -43,7 +44,7 @@ const text = p.text,
 let ids = 1,
 	compiles = true;
 
-/** The kinds of exchange that the server answers with each message, for answered() */
+/** The kinds of exchange that the server answers with each message, for #answered() */
 const answers = {
 	/** ParseComplete, ParameterDescription, NoData */
 	statement: ["query", "describe"],
@@ -87,7 +88,7 @@ type Base = {
 	synced: boolean;
 	/** Whether the exchange's ReadyForQuery has come */
 	done: boolean;
-	/** `epoch` as of the exchange's write */
+	/** The connection's `#epoch` as of the exchange's write */
 	epoch: number;
 	/** Whether the statement ends a transaction */
 	ends: boolean;
@@ -103,7 +104,7 @@ type Base = {
 	own: Failure | null;
 	/** The scheduler's estimate of the exchange's time, in ms, or undefined without an estimate */
 	cost: number | undefined;
-	/** When the exchange became the head of `sent`, by `timers.now()`, so that the server works on it; null until then */
+	/** When the exchange became the head of `#sent`, by `#timers.now()`, so that the server works on it; null until then */
 	headed: number | null;
 	/** When the watchdog last logged the exchange as not finished (see unanswered()); null if never */
 	reported: number | null;
@@ -169,7 +170,7 @@ type QueryExchange = UserBase &
 		/** For a retry: the entry of the exchange that is retried */
 		previous: Entry | null;
 		/**
-		 * Whether the exchange prepares the statement of `entry`: register() sets this as it puts the
+		 * Whether the exchange prepares the statement of `entry`: #register() sets this as it puts the
 		 * exchange's new entry in the cache. While it is false, `entry` is null (as for the unnamed
 		 * statement) or an entry that another exchange made.
 		 */
@@ -270,7 +271,7 @@ type Entry = {
 	oids: number[] | null;
 	/** The columns of the statement's rows, once the server has described them */
 	columns: Column[] | null;
-	// What binary_columns() gives for `columns`, once they are known
+	// What #binary_columns() gives for `columns`, once they are known
 	binary: { columns: Column[]; formats: number[] } | null;
 	/** The serializer of each parameter, once `oids` are known */
 	serializers: ((value: any) => unknown)[] | null;
@@ -303,14 +304,14 @@ export type Events = {
 	// may take the Pooled connection that it made out of the Connection.
 	/** Called once the connection may take queries again */
 	onready(c: Connection): void;
-	/** Called once the connection has closed; pool.ts's onclose() says what the arguments are */
+	/** Called once the connection has closed; pool.ts's #onclose() says what the arguments are */
 	onclose(c: Connection, error: Failure, lease_error: Failure | null, orderly: boolean): void;
 	onnotify: Options["onnotify"];
 	/** Called with each ParameterStatus of connection `c`, at its startup and after */
 	onparameter(key: string, value: string, c: Connection): void;
-	/** Throttles the lines about the server's own trouble (see ErrorResponse()) for the whole pool */
+	/** Throttles the lines about the server's own trouble (see #ErrorResponse()) for the whole pool */
 	trouble: Throttle;
-	/** Called with how long the head of `sent` took, for the scheduler */
+	/** Called with how long the head of `#sent` took, for the scheduler */
 	ontimed: (sample: number, t: number) => void;
 };
 
@@ -320,306 +321,339 @@ type Description = { params: number[]; columns: Column[] | null };
 /** The `transform.value.from` of the options, or null for a raw() query */
 type From = Options["transform"]["value"]["from"] | null;
 
-/** A connection: what Connection() returns */
-export type Connection = ReturnType<typeof Connection>;
+/**
+ * A connection to the server, from the end of its startup: writes the exchanges that the pool
+ * gives it, in order, and reads the server's answers to them
+ */
+export class Connection {
+	readonly #ready: Ready;
+	readonly #options: Options;
+	readonly #events: Events;
+	readonly #socket: Socket;
+	readonly #timers: Timers;
+	readonly #transform: Options["transform"];
+	readonly #sent: Exchange[] = [];
+	readonly #pending: Exchange[] = [];
+	readonly #running = new Set<Query>();
+	readonly #open = new Set<Exchange>();
+	readonly prepared = new Map<string, Entry>();
+	readonly #out = new p.Writer();
+	readonly #frames: p.Frames;
+	// The connection's target, as its log lines name it
+	readonly #where: string;
+	#blocker: Exchange | null = null;
+	#rolling = false;
+	// How many CancelRequests are in flight; until there are none, nothing more is written.
+	#cancelling = 0;
+	// How many local exchanges wait for #settle_soon() to settle them; they count as in flight.
+	#settling = 0;
+	#fence: Exchange | null = null;
+	// The exchange whose messages #write() is making, or the head of `#sent` whose Bind and Execute
+	// #described() is making; both run user code (a debug callback, a custom type's serializer)
+	// that may cancel a query. Null otherwise. See #nothing_behind() and #release().
+	#writing: Exchange | null = null;
+	// Whether that user code canceled the query of `#writing`, whose messages are then dropped
+	#withdrawn = false;
+	#drained: (() => void) | null = null;
+	#status: string;
+	#flushing = false;
+	#closed: ReturnType<typeof Errors.connection> | null = null;
+	// Set by close() and by destroy(). The promise of close() resolves once the socket has
+	// closed; the one that destroy() makes is resolved from the start, before the socket closes.
+	#closing: PromiseWithResolvers<void> | null = null;
+	// Whether destroy() was called. If it was called before the socket closed, `#closed` gets the
+	// code CONNECTION_DESTROYED; otherwise (also after close()), `#closed` gets CONNECTION_CLOSED.
+	#destroyed = false;
+	// Whether #terminate() sent Terminate, which it does only with nothing in flight
+	#terminated = false;
+	// A fatal error that came with no query to give it to: a broken frame, a frame that no
+	// query asked for, or an ErrorResponse while nothing was in flight.
+	#connection_error: Failure | null = null;
+	#portals = 0;
+	#traced = 0;
+	#epoch = 0;
+	#head_since = 0;
+	// When the connection last had nothing in flight, for the log line of a close
+	#idle_since: number;
+	// Why close() was called, for the log line of an orderly close; null if it was not called
+	#close_reason: string | null = null;
+	readonly id = ids++;
+	readonly host: string | null;
+	readonly port: number;
+	readonly backend: p.Backend | null;
+	readonly parameters: Record<string, string>;
+	/** The lease that the connection is under, which the pool sets and clears */
+	lease: Lease | null = null;
 
-export function Connection(ready: Ready, options: Options, events: Events) {
-	const { socket } = ready,
-		timers = options.timers,
-		{ transform } = options,
-		sent: Exchange[] = [],
-		pending: Exchange[] = [],
-		running = new Set<Query>(),
-		open = new Set<Exchange>(),
-		prepared = new Map<string, Entry>(),
-		out = new p.Writer(),
-		frames = new p.Frames(frame, socket.shared, abandon),
-		// The connection's target, as its log lines name it
-		where = target(options, ready.host, ready.port);
-
-	let blocker: Exchange | null = null,
-		rolling = false,
-		// How many CancelRequests are in flight; until there are none, nothing more is written.
-		cancelling = 0,
-		// How many local exchanges wait for settle_soon() to settle them; they count as in flight.
-		settling = 0,
-		fence: Exchange | null = null,
-		// The exchange whose messages write() is making, or the head of `sent` whose Bind and Execute
-		// described() is making; both run user code (a debug callback, a custom type's serializer)
-		// that may cancel a query. Null otherwise. See nothing_behind() and release().
-		writing: Exchange | null = null,
-		// Whether that user code canceled the query of `writing`, whose messages are then dropped
-		withdrawn = false,
-		drained: (() => void) | null = null,
-		status = ready.status,
-		flushing = false,
-		closed: ReturnType<typeof Errors.connection> | null = null,
-		// Set by close() and by destroy(). The promise of close() resolves once the socket has
-		// closed; the one that destroy() makes is resolved from the start, before the socket closes.
-		closing: PromiseWithResolvers<void> | null = null,
-		// Whether destroy() was called. If it was called before the socket closed, `closed` gets the
-		// code CONNECTION_DESTROYED; otherwise (also after close()), `closed` gets CONNECTION_CLOSED.
-		destroyed = false,
-		// Whether terminate() sent Terminate, which it does only with nothing in flight
-		terminated = false,
-		// A fatal error that came with no query to give it to: a broken frame, a frame that no
-		// query asked for, or an ErrorResponse while nothing was in flight.
-		connection_error: Failure | null = null,
-		portals = 0,
-		traced = 0,
-		epoch = 0,
-		head_since = 0,
-		// When the connection last had nothing in flight, for the log line of a close
-		idle_since = timers.now(),
-		// Why close() was called, for the log line of an orderly close; null if it was not called
-		close_reason: string | null = null;
-
-	const connection = {
-		id: ids++,
-		host: ready.host,
-		port: ready.port,
-		backend: ready.backend,
-		parameters: ready.parameters,
-		prepared,
-		lease: null as Lease | null,
-		get status() {
-			return status;
-		},
-		get inflight() {
-			// The exchange that write() is making is in neither `sent` nor `pending` yet
-			const made = writing === null || sent[0] === writing ? 0 : 1;
-			return sent.length + pending.length + settling + made;
-		},
-		/**
-		 * Whether an exchange that must run alone, such as a cursor or a stream, is in flight, or a
-		 * cancel request holds the connection (see `held`). The pool pipelines nothing onto an
-		 * exclusive connection. A query of its lease (if it has one) still comes to it, and waits in
-		 * `pending` until that exchange has ended and no cancel request holds the connection (while a
-		 * COPY's stream is open, queue() fails it instead)
-		 */
-		get exclusive() {
-			return (!!blocker && exclusive(blocker)) || cancelling > 0;
-		},
-		/**
-		 * Whether a cancel request holds the connection: until the server has handled the request,
-		 * or the request has failed, the connection writes nothing more, so that the request cannot
-		 * hit a later query (see hold())
-		 */
-		get held() {
-			return cancelling > 0;
-		},
-		get copying() {
-			return !!blocker && blocker.streaming && blocker.open;
-		},
-		get closed() {
-			return closed;
-		},
-		get closing() {
-			return !!closing;
-		},
-		send,
-		simple,
-		describe,
-		local,
-		cancel,
-		close,
-		destroy,
-		ref: () => socket.ref(),
-		unref: () => socket.unref(),
-		backlog,
-		costly,
-		unanswered,
-	};
-
-	socket.ondata = (x) => frames.push(x);
-	socket.ondrain = ondrain;
-	socket.onclose = onclose;
-	// The startup's ParameterStatus values, before whatever the server sent after ReadyForQuery
-	if (events.onparameter) {
-		for (const [k, v] of Object.entries(ready.parameters)) {
-			events.onparameter(k, v, connection);
+	/**
+	 * @param ready - what the startup hands over: the socket, and what the server said of itself
+	 * @param options - the pool's options
+	 * @param events - the pool's types and callbacks
+	 */
+	constructor(ready: Ready, options: Options, events: Events) {
+		this.#ready = ready;
+		this.#options = options;
+		this.#events = events;
+		this.#socket = ready.socket;
+		this.#timers = options.timers;
+		this.#transform = options.transform;
+		this.#frames = new p.Frames(
+			(type, x, start, end) => this.#frame(type, x, start, end),
+			this.#socket.shared,
+			(error) => this.#abandon(error),
+		);
+		this.#where = target(options, ready.host, ready.port);
+		this.#status = ready.status;
+		this.#idle_since = this.#timers.now();
+		this.host = ready.host;
+		this.port = ready.port;
+		this.backend = ready.backend;
+		this.parameters = ready.parameters;
+		this.#socket.ondata = (x) => this.#frames.push(x);
+		this.#socket.ondrain = () => this.#ondrain();
+		this.#socket.onclose = (error: Error | null) => this.#onclose(error);
+		// The startup's ParameterStatus values, before whatever the server sent after ReadyForQuery
+		if (events.onparameter) {
+			for (const [k, v] of Object.entries(ready.parameters)) {
+				events.onparameter(k, v, this);
+			}
 		}
+		if (ready.rest && ready.rest.length) {
+			this.#frames.push(ready.rest);
+		}
+		this.#socket.resume();
 	}
-	if (ready.rest && ready.rest.length) {
-		frames.push(ready.rest);
+
+	get status() {
+		return this.#status;
 	}
-	socket.resume();
 
-	return connection;
+	get inflight() {
+		// The exchange that #write() is making is in neither `#sent` nor `#pending` yet
+		const made = this.#writing === null || this.#sent[0] === this.#writing ? 0 : 1;
+		return this.#sent.length + this.#pending.length + this.#settling + made;
+	}
 
-	function ondrain() {
-		const x = drained;
-		drained = null;
+	/**
+	 * Whether an exchange that must run alone, such as a cursor or a stream, is in flight, or a
+	 * cancel request holds the connection (see `held`). The pool pipelines nothing onto an
+	 * exclusive connection. A query of its lease (if it has one) still comes to it, and waits in
+	 * `#pending` until that exchange has ended and no cancel request holds the connection (while a
+	 * COPY's stream is open, #queue() fails it instead)
+	 */
+	get exclusive() {
+		return (!!this.#blocker && exclusive(this.#blocker)) || this.#cancelling > 0;
+	}
+
+	/**
+	 * Whether a cancel request holds the connection: until the server has handled the request,
+	 * or the request has failed, the connection writes nothing more, so that the request cannot
+	 * hit a later query (see #hold())
+	 */
+	get held() {
+		return this.#cancelling > 0;
+	}
+
+	get copying() {
+		return !!this.#blocker && this.#blocker.streaming && this.#blocker.open;
+	}
+
+	get closed() {
+		return this.#closed;
+	}
+
+	get closing() {
+		return !!this.#closing;
+	}
+
+	ref() {
+		return this.#socket.ref();
+	}
+
+	unref() {
+		return this.#socket.unref();
+	}
+
+	#ondrain() {
+		const x = this.#drained;
+		this.#drained = null;
 		if (x) {
 			x();
 		}
 	}
 
-	function schedule(at_once?: boolean) {
-		if (at_once || out.length >= 65536) {
-			return flush();
+	#schedule(at_once?: boolean) {
+		if (at_once || this.#out.length >= 65536) {
+			return this.#flush();
 		}
 
-		if (!flushing) {
-			flushing = true;
-			process.nextTick(flush);
+		if (!this.#flushing) {
+			this.#flushing = true;
+			process.nextTick(() => this.#flush());
 		}
 		return true;
 	}
 
-	function flush() {
-		flushing = false;
-		if (closed) {
-			out.take();
+	#flush() {
+		this.#flushing = false;
+		if (this.#closed) {
+			this.#out.take();
 			return true;
 		}
 
-		return out.length ? socket.write(out.take()) : true;
+		return this.#out.length ? this.#socket.write(this.#out.take()) : true;
 	}
 
-	function refresh() {
-		if (blocker && !holds(blocker, socket.serial)) {
-			blocker = null;
+	#refresh() {
+		if (this.#blocker && !holds(this.#blocker, this.#socket.serial)) {
+			this.#blocker = null;
 		}
-		release();
+		this.#release();
 	}
 
-	function queue(x: Exchange) {
-		if (closed) {
-			settle_error(x, copy_error(closed));
+	#queue(x: Exchange) {
+		if (this.#closed) {
+			this.#settle_error(x, copy_error(this.#closed));
 			return;
 		}
 
-		if (blocker && blocker.streaming && blocker.open) {
-			settle_error(x, Errors.generic("COPY_IN_PROGRESS", "You cannot execute queries during copy"));
+		if (this.#blocker && this.#blocker.streaming && this.#blocker.open) {
+			this.#settle_error(
+				x,
+				Errors.generic("COPY_IN_PROGRESS", "You cannot execute queries during copy"),
+			);
 			return;
 		}
 
 		if (x.query) {
-			x.query.state = connection.backend;
+			x.query.state = this.backend;
 		}
-		if (fence) {
-			pending.splice(pending.indexOf(fence), 0, x);
-		} else if (x.ends && open.size) {
-			pending.push((fence = x));
+		if (this.#fence) {
+			this.#pending.splice(this.#pending.indexOf(this.#fence), 0, x);
+		} else if (x.ends && this.#open.size) {
+			this.#pending.push((this.#fence = x));
 		} else {
-			pending.push(x);
+			this.#pending.push(x);
 		}
 
-		release();
+		this.#release();
 	}
 
 	/**
-	 * Writes what waits in `pending`, in order, until the next exchange must wait: for an exchange in
-	 * flight that must run alone (`blocker`), for the cursors that the end of a transaction waits for
-	 * (`fence`), for a cancel request (see hold()), or, if it must run alone itself, for what is in
-	 * flight. Writes nothing while write() makes an exchange: user code that write() runs (a debug
+	 * Writes what waits in `#pending`, in order, until the next exchange must wait: for an exchange in
+	 * flight that must run alone (`#blocker`), for the cursors that the end of a transaction waits for
+	 * (`#fence`), for a cancel request (see #hold()), or, if it must run alone itself, for what is in
+	 * flight. Writes nothing while #write() makes an exchange: user code that #write() runs (a debug
 	 * callback, a custom type's serializer) can call this, by cancel() of a waiting query, or by
-	 * queue() of a query that the pool gives the connection meanwhile, and writing then would put
-	 * the next exchange in `sent` ahead of the one whose messages are in `out` already. The release()
-	 * that called write() goes on once write() returns.
+	 * #queue() of a query that the pool gives the connection meanwhile, and writing then would put
+	 * the next exchange in `#sent` ahead of the one whose messages are in `#out` already. The #release()
+	 * that called #write() goes on once #write() returns.
 	 */
-	function release() {
-		if (writing !== null) {
+	#release() {
+		if (this.#writing !== null) {
 			return;
 		}
-		for (let x = pending[0]; !blocker && x !== undefined && x !== fence; x = pending[0]) {
-			// Nothing is written while a cancel request holds the connection (see hold()). An
+		for (
+			let x = this.#pending[0];
+			!this.#blocker && x !== undefined && x !== this.#fence;
+			x = this.#pending[0]
+		) {
+			// Nothing is written while a cancel request holds the connection (see #hold()). An
 			// exchange that must run alone waits for what is in flight to end: a query that may be
 			// canceled (see lonely() in pool.ts) is then still unsent if its cancel comes meanwhile.
-			if (cancelling || (x.alone && sent.length)) {
+			if (this.#cancelling || (x.alone && this.#sent.length)) {
 				break;
 			}
-			pending.shift();
-			write(x);
+			this.#pending.shift();
+			this.#write(x);
 		}
 
-		schedule();
+		this.#schedule();
 	}
 
 	/**
 	 * Settles local exchange `x` once the code that wrote it has returned, and then, unless the
-	 * socket has closed meanwhile, calls notify_ready(), because no ReadyForQuery comes for an
+	 * socket has closed meanwhile, calls #notify_ready(), because no ReadyForQuery comes for an
 	 * exchange that wrote nothing.
 	 *
-	 * @param x - a local exchange, with nothing in `sent` ahead of it
+	 * @param x - a local exchange, with nothing in `#sent` ahead of it
 	 */
-	function settle_soon(x: Exchange) {
-		settling++;
+	#settle_soon(x: Exchange) {
+		this.#settling++;
 		queueMicrotask(() => {
-			settling--;
-			settle(x);
-			if (!closed) {
-				notify_ready();
+			this.#settling--;
+			this.#settle(x);
+			if (!this.#closed) {
+				this.#notify_ready();
 			}
 		});
 	}
 
-	function write(x: Exchange) {
-		if (writing !== null) {
+	#write(x: Exchange) {
+		if (this.#writing !== null) {
 			throw new Error("Bug: write() was called while it made the messages of another exchange");
 		}
-		const mark = out.length;
+		const mark = this.#out.length;
 		let result: unknown;
-		writing = x;
+		this.#writing = x;
 		try {
-			result = messages(x);
+			result = this.#messages(x);
 		} catch (error) {
 			x.own = as_error(error);
 			result = skip;
 		} finally {
-			writing = null;
+			this.#writing = null;
 		}
-		const cancelled = withdrawn;
-		withdrawn = false;
-		// That user code closed the socket, which failed what was in `sent` and `pending`, but not `x`
-		if (closed) {
-			out.truncate(mark);
-			settle_error(x, copy_error(closed));
+		const cancelled = this.#withdrawn;
+		this.#withdrawn = false;
+		// That user code closed the socket, which failed what was in `#sent` and `#pending`, but not `x`
+		if (this.#closed) {
+			this.#out.truncate(mark);
+			this.#settle_error(x, copy_error(this.#closed));
 			return;
 		}
 		// That user code canceled the query of `x`, which fails as canceled (also if the code then
 		// threw). Nothing of it was sent, so its lease's transaction goes on, as it does for a query
-		// canceled while it waits in `pending`.
+		// canceled while it waits in `#pending`.
 		if (cancelled) {
 			x.own = Errors.canceled();
 			result = skip;
 		}
 		if (result === skip) {
-			out.truncate(mark);
-			const refusal = skipped(x, !cancelled);
+			this.#out.truncate(mark);
+			const refusal = this.#skipped(x, !cancelled);
 			if (refusal === null) {
 				return;
 			}
 			x = refusal;
 		}
 		if (x.kind === "query" && x.fresh) {
-			register(x, x.fresh);
+			this.#register(x, x.fresh);
 		}
 		if (is_cursor(x) && x.cursor.portal) {
-			open.add(x);
+			this.#open.add(x);
 		}
 		if (x.query) {
-			x.query.active = sent.length === 0;
+			x.query.active = this.#sent.length === 0;
 		}
 		if (x.ends) {
-			epoch++;
+			this.#epoch++;
 		}
-		x.epoch = epoch;
-		if (sent.length === 0) {
-			headed(x, timers.now());
+		x.epoch = this.#epoch;
+		if (this.#sent.length === 0) {
+			this.#headed(x, this.#timers.now());
 		}
-		sent.push(x);
+		this.#sent.push(x);
 		if (x.query && x.query.written === null) {
-			x.query.written = x.headed ?? timers.now();
+			x.query.written = x.headed ?? this.#timers.now();
 		} else if (x.kind === "describe" && x.onwrite !== null) {
 			x.onwrite();
 		}
-		if (holds(x, socket.serial)) {
-			blocker = x;
+		if (holds(x, this.#socket.serial)) {
+			this.#blocker = x;
 		}
 		if (user(x) && x.kind !== "local" && x.trace) {
-			wrote(x, x.trace);
+			this.#wrote(x, x.trace);
 		}
 	}
 
@@ -628,24 +662,24 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 * @returns `skip` if nothing was written: for a local exchange, and for a step that only closes
 	 *   a cursor whose transaction has ended
 	 */
-	function messages(x: Exchange) {
+	#messages(x: Exchange) {
 		switch (x.kind) {
 			case "query":
-				return extended(x);
+				return this.#extended(x);
 			case "simple":
-				debug(x.text, [], []);
-				p.query(out, x.text);
+				this.#debug(x.text, [], []);
+				p.query(this.#out, x.text);
 				x.synced = true;
 				return;
 			case "step":
-				return stepped(x);
+				return this.#stepped(x);
 			case "describe":
-				p.parse(out, "", x.text, x.oids);
-				p.describe(out, "S", "");
-				sync(x);
+				p.parse(this.#out, "", x.text, x.oids);
+				p.describe(this.#out, "S", "");
+				this.#sync(x);
 				return;
 			case "internal":
-				p.query(out, "rollback");
+				p.query(this.#out, "rollback");
 				x.synced = true;
 				return;
 			case "local":
@@ -663,7 +697,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 *   query with a lease and an error of its own, a simple exchange of a query that the server
 	 *   refuses, to be written in `x`'s place, so that the lease's transaction fails too.
 	 */
-	function skipped(x: Exchange, refuse = true): SimpleExchange | null {
+	#skipped(x: Exchange, refuse = true): SimpleExchange | null {
 		if (x.kind === "describe") {
 			// Nothing was written, so the connection goes on; the describe fails with what writing threw
 			x.reject(x.own || new Error("Bug: a describe wrote nothing"));
@@ -671,18 +705,18 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		}
 		if (x.kind === "internal") {
 			// The connection's own messages are always written: this is a bug of this file
-			abandon(x.own || new Error("Bug: an exchange of the connection's own wrote nothing"));
+			this.#abandon(x.own || new Error("Bug: an exchange of the connection's own wrote nothing"));
 			return null;
 		}
-		if (!x.own || x.kind === "step" || !connection.lease || !refuse) {
+		if (!x.own || x.kind === "step" || !this.lease || !refuse) {
 			const settling_locally =
 				x.kind === "local"
 					? x
 					: LocalExchange(x.query, x.lease, x.own, x.kind === "step" ? x.origin : null);
-			if (sent.length === 0) {
-				settle_soon(settling_locally);
+			if (this.#sent.length === 0) {
+				this.#settle_soon(settling_locally);
 			} else {
-				sent.push(settling_locally);
+				this.#sent.push(settling_locally);
 			}
 			return null;
 		}
@@ -692,94 +726,94 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		refusal.cost = x.cost;
 		// Not a COPY that takes data, whatever the query was to be
 		refusal.open = false;
-		sync(refusal, true);
+		this.#sync(refusal, true);
 		return refusal;
 	}
 
-	function sync(x: Exchange, refuse?: boolean) {
+	#sync(x: Exchange, refuse?: boolean) {
 		if (x.synced) {
 			return;
 		}
 
 		x.synced = true;
 		if (refuse) {
-			p.query(out, refused);
+			p.query(this.#out, refused);
 		} else {
-			p.sync(out);
+			p.sync(this.#out);
 		}
-		schedule();
+		this.#schedule();
 	}
 
 	/**
 	 * Puts `entry`, the statement that exchange `x` prepares, in the cache, as the newest entry; and
 	 * closes the oldest statement whose ParseComplete has come, once the cache holds more than `limit`.
 	 */
-	function register(x: QueryExchange, entry: Entry) {
-		const current = prepared.get(entry.name);
+	#register(x: QueryExchange, entry: Entry) {
+		const current = this.prepared.get(entry.name);
 		if (current) {
-			prepared.delete(entry.name);
+			this.prepared.delete(entry.name);
 		}
-		prepared.set(entry.name, entry);
+		this.prepared.set(entry.name, entry);
 		x.entry = entry;
 		x.fresh = null;
 		x.prepares = true;
-		if (prepared.size <= limit) {
+		if (this.prepared.size <= limit) {
 			return;
 		}
 
-		for (const [name, cached] of prepared) {
+		for (const [name, cached] of this.prepared) {
 			if (cached.state !== "parsing") {
-				prepared.delete(name);
-				p.close(out, "S", name);
+				this.prepared.delete(name);
+				p.close(this.#out, "S", name);
 				return;
 			}
 		}
 	}
 
-	function drop(entry: Entry) {
-		if (prepared.get(entry.name) === entry) {
-			prepared.delete(entry.name);
+	#drop(entry: Entry) {
+		if (this.prepared.get(entry.name) === entry) {
+			this.prepared.delete(entry.name);
 		}
 	}
 
-	function send(query: Query) {
+	send(query: Query) {
 		const { statement } = query.wire,
-			x = QueryExchange(query, connection.lease, statement);
+			x = QueryExchange(query, this.lease, statement);
 
 		x.ends =
 			statement.ends === undefined
 				? (statement.ends = ending.test(statement.text))
 				: statement.ends;
-		if (options.scheduler) {
+		if (this.#options.scheduler) {
 			cost(x);
 		}
-		queue(x);
+		this.#queue(x);
 	}
 
 	/**
-	 * Records that exchange `x` became the head of `sent` at `t`: the server works on it from then
+	 * Records that exchange `x` became the head of `#sent` at `t`: the server works on it from then
 	 * on, so its time is counted from `t`.
 	 */
-	function headed(x: Exchange, t: number) {
+	#headed(x: Exchange, t: number) {
 		x.headed = t;
-		head_since = t;
+		this.#head_since = t;
 		if (x.query) {
 			x.query.headed = t;
 		}
 	}
 
 	/**
-	 * Teaches the scheduler how long exchange `x`, the head of `sent` until its ReadyForQuery, took.
+	 * Teaches the scheduler how long exchange `x`, the head of `#sent` until its ReadyForQuery, took.
 	 * A run that failed, say because it was canceled, may have been cut short, so its time is only a
 	 * lower bound: it may raise the statement's estimate, but it doesn't lower or set it, since a
 	 * short estimate would let lonely() in pool.ts pipeline the statement's next query that has a
 	 * signal.
 	 */
-	function timed(x: Exchange) {
-		const t = timers.now();
+	#timed(x: Exchange) {
+		const t = this.#timers.now();
 
 		if (x.cost !== undefined && x.query && x.query.cost) {
-			const sample = t - head_since,
+			const sample = t - this.#head_since,
 				c = x.query.cost,
 				cut = !!x.error || !!x.own;
 			if (c.est === undefined || sample > c.est) {
@@ -789,46 +823,46 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			} else if (!cut) {
 				c.est += (sample - c.est) * 0.1;
 			}
-			if (events.ontimed) {
-				events.ontimed(sample, t);
+			if (this.#events.ontimed) {
+				this.#events.ontimed(sample, t);
 			}
 		}
 
-		head_since = t;
+		this.#head_since = t;
 	}
 
-	function backlog(t: number) {
+	backlog(t: number) {
 		let w = 0;
-		for (let i = 0; i < sent.length; i++) {
-			const e = sent[i].cost || 0;
+		for (let i = 0; i < this.#sent.length; i++) {
+			const e = this.#sent[i].cost || 0;
 			if (i === 0) {
-				const elapsed = t - head_since;
+				const elapsed = t - this.#head_since;
 				w += elapsed < e ? e - elapsed : elapsed;
 			} else {
 				w += e;
 			}
 		}
 
-		for (let i = 0; i < pending.length; i++) {
-			w += pending[i].cost || 0;
+		for (let i = 0; i < this.#pending.length; i++) {
+			w += this.#pending[i].cost || 0;
 		}
 
 		return w;
 	}
 
 	/**
-	 * Whether some exchange in `sent` or `pending` has a `cost` of at least `ms`: an estimate, made
+	 * Whether some exchange in `#sent` or `#pending` has a `cost` of at least `ms`: an estimate, made
 	 * when its query was sent, of the milliseconds that the whole exchange takes (`unknown` if there
 	 * was no estimate yet). The time that an exchange has already run is not subtracted.
 	 */
-	function costly(ms: number) {
-		for (const x of sent) {
+	costly(ms: number) {
+		for (const x of this.#sent) {
 			if (x.cost !== undefined && x.cost >= ms) {
 				return true;
 			}
 		}
 
-		for (const x of pending) {
+		for (const x of this.#pending) {
 			if (x.cost !== undefined && x.cost >= ms) {
 				return true;
 			}
@@ -837,10 +871,10 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		return false;
 	}
 
-	function extended(x: QueryExchange) {
+	#extended(x: QueryExchange) {
 		const { query, statement } = x,
 			{ built } = query.wire,
-			cached = statement.name ? prepared.get(statement.name) : null,
+			cached = statement.name ? this.prepared.get(statement.name) : null,
 			// Whether another exchange has written the Parse of the statement's name, and its
 			// ParseComplete hasn't come. The server may refuse that Parse, and then has another
 			// statement under the name, or doesn't have one. So `x` doesn't use the name: it parses the
@@ -850,7 +884,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			current = parsing ? null : cached;
 
 		if (x.cursor) {
-			x.cursor.portal = transaction() ? "c" + portals++ : "";
+			x.cursor.portal = this.#transaction() ? "c" + this.#portals++ : "";
 		}
 
 		// An entry without parameter types belongs to an exchange that waits for its statement's
@@ -869,14 +903,14 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			x.entry = current;
 			x.columns = binary ? binary.columns : current.columns;
 			x.formats = binary ? binary.formats : null;
-			return run(x, name, serialize(current.oids, built, current));
+			return this.#run(x, name, this.#serialize(current.oids, built, current));
 		}
 
 		if (x.retried) {
 			x.verify = true;
-			p.parse(out, "", statement.text, built.oids);
-			p.describe(out, "S", "");
-			p.flush(out);
+			p.parse(this.#out, "", statement.text, built.oids);
+			p.describe(this.#out, "S", "");
+			p.flush(this.#out);
 			x.describing = true;
 			return;
 		}
@@ -886,19 +920,19 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			x.fresh = Entry(name, typed ? built.oids : null);
 		}
 		if (current) {
-			p.close(out, "S", name);
+			p.close(this.#out, "S", name);
 		}
-		p.parse(out, name, statement.text, built.oids);
-		p.describe(out, "S", name);
+		p.parse(this.#out, name, statement.text, built.oids);
+		p.describe(this.#out, "S", name);
 
 		if (!typed) {
-			p.flush(out);
+			p.flush(this.#out);
 			x.describing = true;
 			return;
 		}
 
 		x.learn = x.fresh !== null;
-		run(x, name, serialize(built.oids, built, x.fresh || {}));
+		this.#run(x, name, this.#serialize(built.oids, built, x.fresh || {}));
 	}
 
 	/**
@@ -906,14 +940,14 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 * @param name - the statement's name; "" for the unnamed statement
 	 * @param values - the parameters, serialized
 	 */
-	function run(x: QueryExchange, name: string, values: Value[]) {
-		const mark = out.length,
+	#run(x: QueryExchange, name: string, values: Value[]) {
+		const mark = this.#out.length,
 			{ cursor } = x,
 			// The unnamed portal of a cursor gets a Flush, so that its rows can be read, and a Sync later
 			flushes = cursor !== null && cursor.portal === "";
 		try {
 			p.run(
-				out,
+				this.#out,
 				cursor ? cursor.portal : "",
 				name,
 				values,
@@ -922,13 +956,13 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 				x.formats,
 			);
 		} catch (error) {
-			out.truncate(mark);
+			this.#out.truncate(mark);
 			throw error;
 		}
 		if (!flushes) {
 			x.synced = true;
 		}
-		debug(x.statement.text, values, x.entry?.oids ?? x.params ?? x.query.wire.built.oids);
+		this.#debug(x.statement.text, values, x.entry?.oids ?? x.params ?? x.query.wire.built.oids);
 	}
 
 	/**
@@ -937,7 +971,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 * @param oids - the types of the parameters
 	 * @param columns - the columns of the rows
 	 */
-	function learned(entry: Entry, statement: Statement, oids: number[], columns: Column[]) {
+	#learned(entry: Entry, statement: Statement, oids: number[], columns: Column[]) {
 		const shape = oids.join() + ":" + columns.map((x) => x.type).join();
 		entry.oids = oids;
 		entry.columns = columns;
@@ -948,7 +982,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			statement.shape = shape;
 		}
 		entry.version = statement.version;
-		entry.binary = binary_columns(columns);
+		entry.binary = this.#binary_columns(columns);
 	}
 
 	/**
@@ -957,7 +991,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 *   format for each column that is read in binary, and the result format of each column for
 	 *   Bind (1 for binary, 0 for text); or null, if no column is read in binary
 	 */
-	function binary_columns(columns: Column[]) {
+	#binary_columns(columns: Column[]) {
 		let binary: Entry["binary"] = null;
 		for (let i = 0; i < columns.length; i++) {
 			// The parser that the column has as text, so that the decoder gives what it would
@@ -977,9 +1011,9 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 *                `sql.typed()`) keeps the serializer of its own type, whatever the server says
 	 * @param cache - the statement's entry, whose `serializers` are kept, or an object that is dropped
 	 */
-	function serialize(oids: number[], built: Built, cache: { serializers?: Serializer[] | null }) {
+	#serialize(oids: number[], built: Built, cache: { serializers?: Serializer[] | null }) {
 		if (!cache.serializers) {
-			cache.serializers = oids.map((x, i) => events.types.serializer(built.oids[i] || x));
+			cache.serializers = oids.map((x, i) => this.#events.types.serializer(built.oids[i] || x));
 		}
 		const serializers = cache.serializers,
 			values = built.values,
@@ -1004,11 +1038,11 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		return serialized;
 	}
 
-	function transaction() {
-		return !!connection.lease && connection.lease.kind === "transaction";
+	#transaction() {
+		return !!this.lease && this.lease.kind === "transaction";
 	}
 
-	function described(x: QueryExchange) {
+	#described(x: QueryExchange) {
 		x.describing = false;
 		x.described = true;
 		// The server drops a cancel request that comes while it waits for the rest of the query, so
@@ -1016,37 +1050,37 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		// the description, as it would have.
 		if (x.stopped) {
 			if (x.entry && !x.verify) {
-				learned(x.entry, x.statement, x.params || [], x.columns || []);
+				this.#learned(x.entry, x.statement, x.params || [], x.columns || []);
 			}
 			x.own = Errors.canceled();
-			sync(x, !!connection.lease);
+			this.#sync(x, !!this.lease);
 			return;
 		}
-		const mark = out.length;
+		const mark = this.#out.length;
 		let failure: Failure | null = null;
 		// The serializers and the debug callback are user code, which may cancel the query (see
 		// cancel())
-		writing = x;
+		this.#writing = x;
 		try {
-			bind_described(x);
+			this.#bind_described(x);
 		} catch (error) {
 			failure = as_error(error);
 		} finally {
-			writing = null;
+			this.#writing = null;
 		}
-		const cancelled = withdrawn;
-		withdrawn = false;
+		const cancelled = this.#withdrawn;
+		this.#withdrawn = false;
 		if (cancelled) {
 			failure = Errors.canceled();
 		}
 		// Whatever was written of the Bind, Execute and Sync is dropped, so that the query doesn't
 		// run. A query that the code canceled ends with a Sync, so that its lease's transaction goes
-		// on, as in write()
+		// on, as in #write()
 		if (failure !== null) {
-			out.truncate(mark);
+			this.#out.truncate(mark);
 			x.synced = false;
 			x.own = failure;
-			sync(x, !!connection.lease && !cancelled);
+			this.#sync(x, !!this.lease && !cancelled);
 		}
 	}
 
@@ -1055,7 +1089,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 * described; or, for a retry whose statement has the shape it had, only the Sync, so that `x`
 	 * fails with the error that it retries.
 	 */
-	function bind_described(x: QueryExchange) {
+	#bind_described(x: QueryExchange) {
 		const { built } = x.query.wire,
 			params = x.params || [],
 			columns = x.columns || [];
@@ -1065,44 +1099,44 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			if (previous && same(previous, params, columns)) {
 				if (x.original) {
 					x.own = x.original;
-					sync(x);
+					this.#sync(x);
 					return;
 				}
 			} else if (previous) {
-				stale(previous);
+				this.#stale(previous);
 				x.statement.version++;
 			}
-			run(x, "", serialize(params, built, {}));
+			this.#run(x, "", this.#serialize(params, built, {}));
 			return;
 		}
 		const entry = x.entry;
 		if (entry) {
-			learned(entry, x.statement, params, columns);
+			this.#learned(entry, x.statement, params, columns);
 		}
-		run(x, name_of(x), serialize(params, built, entry || {}));
+		this.#run(x, name_of(x), this.#serialize(params, built, entry || {}));
 	}
 
 	/**
 	 * Describes a statement: resolves with its parameter types and columns.
 	 * @param onwrite - called once the Describe has been written, for the pool's log line
 	 */
-	function describe(statement_text: string, oids: number[], onwrite: (() => void) | null = null) {
+	describe(statement_text: string, oids: number[], onwrite: (() => void) | null = null) {
 		return new Promise<Description>((resolve, reject) => {
-			queue(DescribeExchange(connection.lease, statement_text, oids, resolve, reject, onwrite));
+			this.#queue(DescribeExchange(this.lease, statement_text, oids, resolve, reject, onwrite));
 		});
 	}
 
-	function simple(query: Query, sql: string) {
-		const x = SimpleExchange(query, connection.lease, sql);
+	simple(query: Query, sql: string) {
+		const x = SimpleExchange(query, this.lease, sql);
 		x.ends = ending.test(sql);
-		if (options.scheduler) {
+		if (this.#options.scheduler) {
 			cost(x);
 		}
-		queue(x);
+		this.#queue(x);
 	}
 
-	function local(query: Query, error: Error) {
-		queue(LocalExchange(query, connection.lease, error, null));
+	local(query: Query, error: Error) {
+		this.#queue(LocalExchange(query, this.lease, error, null));
 	}
 
 	/**
@@ -1110,28 +1144,28 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 * when the request arrives. Once the server has finished `x`, that is the next exchange written,
 	 * if there is one; and the client can't tell whether the server has finished `x`.
 	 *
-	 * @param x - an exchange of `sent`
+	 * @param x - an exchange of `#sent`
 	 * @returns whether a cancel request for `x` can only cancel `x`: no exchange that the server
-	 *   answers was written after `x`, and write() is not making one
+	 *   answers was written after `x`, and #write() is not making one
 	 */
-	function nothing_behind(x: UserExchange) {
-		const i = sent.indexOf(x);
+	#nothing_behind(x: UserExchange) {
+		const i = this.#sent.indexOf(x);
 		if (i === -1) {
 			throw new Error("Bug: nothing_behind() needs an exchange of sent");
 		}
-		return writing === null && sent.slice(i + 1).every((y) => y.kind === "local");
+		return this.#writing === null && this.#sent.slice(i + 1).every((y) => y.kind === "local");
 	}
 
 	/**
 	 * Logs that the connection doesn't send a cancel request for exchange `x`, since another exchange
-	 * was written behind `x` (see nothing_behind()). At info, because `.signal()` ignores the
+	 * was written behind `x` (see #nothing_behind()). At info, because `.signal()` ignores the
 	 * rejection, and the query then runs until it finishes.
 	 * @returns a promise that rejects with CANCEL_NOT_SENT
 	 */
-	function not_sent(x: UserExchange) {
+	#not_sent(x: UserExchange) {
 		log.connection.info(
 			"didn't send a cancel request for a query on connection {id} to {target}: the connection has sent another query after it, or is sending one, which the request could cancel instead; sql: {text}",
-			{ id: connection.id, target: where, text: excerpt(text_of(x)) },
+			{ id: this.id, target: this.#where, text: excerpt(text_of(x)) },
 		);
 		return Promise.reject(
 			Errors.generic(
@@ -1142,28 +1176,28 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	}
 
 	/**
-	 * Sends a CancelRequest for exchange `x`, the head of `sent`, unless one is in
+	 * Sends a CancelRequest for exchange `x`, the head of `#sent`, unless one is in
 	 * flight already, and writes nothing more on this connection until the server
 	 * has closed the cancel connection. PostgreSQL drops a cancel that reaches a backend waiting for its
 	 * next command, so the cancel can't hit a query written after that. If an exchange was written
-	 * behind `x` already, doesn't send anything (see nothing_behind()).
+	 * behind `x` already, doesn't send anything (see #nothing_behind()).
 	 *
 	 * @returns a promise that settles as the CancelRequest does, or that rejects with
 	 *   CANCEL_NOT_SENT
 	 */
-	function stop(x: UserExchange) {
+	#stop(x: UserExchange) {
 		// A cancel request for anything else would hit whatever the backend runs next
-		if (sent[0] !== x) {
-			const i = sent.indexOf(x);
+		if (this.#sent[0] !== x) {
+			const i = this.#sent.indexOf(x);
 			const got = i === -1 ? "an exchange that is not in sent" : "sent[" + i + "]";
 			throw new Error("Bug: stop() needs sent[0], but got " + got);
 		}
 		if (!x.stopping) {
-			if (!nothing_behind(x)) {
-				return not_sent(x);
+			if (!this.#nothing_behind(x)) {
+				return this.#not_sent(x);
 			}
 			x.stopped = true;
-			x.stopping = ready.cancel();
+			x.stopping = this.#ready.cancel();
 			// The server drops a cancel request that arrives between two messages of an
 			// exchange, so a later call sends another. Before the hold, which may make
 			// the connection write again
@@ -1171,7 +1205,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 				x.stopping = null;
 			};
 			x.stopping.then(settled, settled);
-			hold(x.stopping);
+			this.#hold(x.stopping);
 		}
 		return x.stopping;
 	}
@@ -1179,7 +1213,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	/**
 	 * Writes nothing more on this connection until `promise` settles, and the pool
 	 * sends it no queries meanwhile. Then the connection writes what waits in
-	 * `pending`, and tells the pool that it can take queries again.
+	 * `#pending`, and tells the pool that it can take queries again.
 	 *
 	 * If `promise` rejects with CONNECT_TIMEOUT, the cancel request may still reach
 	 * the server and cancel whatever the backend runs then, so the connection
@@ -1187,22 +1221,22 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 *
 	 * @param promise settles once a cancel request has been handled, or has failed
 	 */
-	function hold(promise: Promise<unknown>) {
+	#hold(promise: Promise<unknown>) {
 		const done = () => {
-			cancelling--;
-			if (cancelling === 0 && !closed) {
-				release();
-				notify_ready();
+			this.#cancelling--;
+			if (this.#cancelling === 0 && !this.#closed) {
+				this.#release();
+				this.#notify_ready();
 			}
 		};
-		cancelling++;
+		this.#cancelling++;
 		promise.then(done, (error) => {
 			if (error?.code === "CONNECT_TIMEOUT") {
-				abandon(error);
+				this.#abandon(error);
 			} else {
 				log.connection.warn(
 					"cancel request for connection {id} to {target} failed; the query may still be running: {reason}",
-					{ id: connection.id, target: where, reason: reason(error), error },
+					{ id: this.id, target: this.#where, reason: reason(error), error },
 				);
 				done();
 			}
@@ -1210,21 +1244,21 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	}
 
 	/**
-	 * Stops the COPY of exchange `x`, the head of `sent`, as the protocol allows.
+	 * Stops the COPY of exchange `x`, the head of `#sent`, as the protocol allows.
 	 * COPY FROM and COPY BOTH stop with CopyFail and CopyDone, because the server
 	 * holds back a cancel request while it waits for COPY data. COPY TO stops only
 	 * with a cancel request. A COPY TO stream, or a stream still sending, fails with
-	 * `Errors.canceled()` right away, unless stop() refuses to send the cancel request, since the
+	 * `Errors.canceled()` right away, unless #stop() refuses to send the cancel request, since the
 	 * COPY then runs to its end.
 	 *
 	 * @returns a promise that settles once the stop has been sent, or that rejects with
-	 *   CANCEL_NOT_SENT (see stop())
+	 *   CANCEL_NOT_SENT (see #stop())
 	 */
-	function cancel_copy(x: CopyExchange) {
+	#cancel_copy(x: CopyExchange) {
 		if (x.copy === "out") {
 			// Also once the COPY data has ended, since statements after the COPY in the same
 			// query may still run. Before the destroy, so that the hold also covers what resuming the socket finishes
-			const stopped = stop(x);
+			const stopped = this.#stop(x);
 			if (x.stream && x.stopping !== null) {
 				x.stream.destroy(Errors.canceled());
 			}
@@ -1234,171 +1268,174 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			x.stream.destroy(Errors.canceled());
 			return Promise.resolve();
 		}
-		return stop(x);
+		return this.#stop(x);
 	}
 
-	function cancel(query: Query) {
-		const in_flight = sent[0];
+	cancel(query: Query) {
+		const in_flight = this.#sent[0];
 		if (
-			running.has(query) ||
+			this.#running.has(query) ||
 			(in_flight && in_flight.kind === "query" && in_flight.query === query && in_flight.awaiting)
 		) {
 			query.aborted = Errors.canceled();
 			return Promise.resolve();
 		}
 		// Called from the query's own debug callback or serializer: it fails as canceled, and whatever
-		// was written of it is dropped (see write() and described())
-		if (writing !== null && writing.query === query) {
-			withdrawn = true;
+		// was written of it is dropped (see #write() and #described())
+		if (this.#writing !== null && this.#writing.query === query) {
+			this.#withdrawn = true;
 			return Promise.resolve();
 		}
-		const i = pending.findIndex((x) => x.query === query);
+		const i = this.#pending.findIndex((x) => x.query === query);
 
 		if (i !== -1) {
-			const [x] = pending.splice(i, 1);
-			if (x === fence) {
-				fence = null;
+			const [x] = this.#pending.splice(i, 1);
+			if (x === this.#fence) {
+				this.#fence = null;
 			}
-			settle_error(x, Errors.canceled());
-			release();
+			this.#settle_error(x, Errors.canceled());
+			this.#release();
 			return Promise.resolve();
 		}
 
-		const x = sent.find((item): item is UserExchange | LocalExchange => item.query === query);
+		const x = this.#sent.find((item): item is UserExchange | LocalExchange => item.query === query);
 		// A local exchange wrote nothing, and fails with its own error
 		if (!x || x.kind === "local") {
 			return Promise.resolve();
 		}
 		// A cancel request could cancel what was written behind `x`, but the cursor of a named portal
 		// can still stop at its next step, as between two batches
-		if (cursor_of(x) !== null && !nothing_behind(x)) {
+		if (cursor_of(x) !== null && !this.#nothing_behind(x)) {
 			query.aborted = Errors.canceled();
 			return Promise.resolve();
 		}
 
-		if (x !== sent[0]) {
-			// Once `x` is the head, this settles as stop() does, unless the connection closes before
-			// then or before stop() has settled: then it resolves, since `x` fails with the close.
+		if (x !== this.#sent[0]) {
+			// Once `x` is the head, this settles as #stop() does, unless the connection closes before
+			// then or before #stop() has settled: then it resolves, since `x` fails with the close.
 			// Every call gets the same promise. Until then nothing more is written, since the cancel
 			// request could hit it.
 			if (!x.cancel) {
-				if (!nothing_behind(x)) {
-					return not_sent(x);
+				if (!this.#nothing_behind(x)) {
+					return this.#not_sent(x);
 				}
 				x.cancel = Promise.withResolvers<void>();
-				// Once `x` is the head, stop() holds the connection too, and its hold reports a failed
+				// Once `x` is the head, #stop() holds the connection too, and its hold reports a failed
 				// cancel request, so this one only waits
-				hold(x.cancel.promise.catch(() => {}));
+				this.#hold(x.cancel.promise.catch(() => {}));
 			}
 			return x.cancel.promise;
 		}
-		return x.kind !== "step" && x.copy ? cancel_copy(x) : stop(x);
+		return x.kind !== "step" && x.copy ? this.#cancel_copy(x) : this.#stop(x);
 	}
 
 	/**
-	 * Closes the connection once nothing is in flight: see finish_closing().
+	 * Closes the connection once nothing is in flight: see #finish_closing().
 	 * @param why - why the pool closes it, such as `idle for 30 s`, for the log line of the close
 	 */
-	function close(why?: string) {
-		if (!closing) {
-			close_reason = why ?? null;
-			closing = Promise.withResolvers<void>();
-			finish_closing();
+	close(why?: string) {
+		if (!this.#closing) {
+			this.#close_reason = why ?? null;
+			this.#closing = Promise.withResolvers<void>();
+			this.#finish_closing();
 		}
-		return closing.promise;
+		return this.#closing.promise;
 	}
 
 	/**
 	 * @returns whether no exchange waits to be written, is being written, waits for its
-	 *   ReadyForQuery, or waits for settle_soon(). A cancel request in flight, and a cursor whose
+	 *   ReadyForQuery, or waits for #settle_soon(). A cancel request in flight, and a cursor whose
 	 *   callback runs between two of its steps, do not count.
 	 */
-	function idle() {
-		return connection.inflight === 0;
+	#idle() {
+		return this.inflight === 0;
 	}
 
 	/**
-	 * If close() was called, and destroy() was not: sends Terminate once idle() is true, or, if
+	 * If close() was called, and destroy() was not: sends Terminate once #idle() is true, or, if
 	 * the socket has closed already, resolves the promise that close() returned.
 	 */
-	function finish_closing() {
-		if (closing && !destroyed && (closed || idle())) {
-			terminate();
+	#finish_closing() {
+		if (this.#closing && !this.#destroyed && (this.#closed || this.#idle())) {
+			this.#terminate();
 		}
 	}
 
 	/**
 	 * Tells the pool that the connection may take queries again, after the end of an exchange or
-	 * of a cancel request's hold; first calls finish_closing().
+	 * of a cancel request's hold; first calls #finish_closing().
 	 */
-	function notify_ready() {
-		finish_closing();
-		events.onready(connection);
+	#notify_ready() {
+		this.#finish_closing();
+		this.#events.onready(this);
 	}
 
-	function terminate() {
-		if (closed) {
-			if (closing) {
-				closing.resolve();
+	#terminate() {
+		if (this.#closed) {
+			if (this.#closing) {
+				this.#closing.resolve();
 			}
 			return;
 		}
-		if (terminated) {
+		if (this.#terminated) {
 			return;
 		}
 
-		flush();
-		terminated = true;
-		socket.end(p.Terminate());
+		this.#flush();
+		this.#terminated = true;
+		this.#socket.end(p.Terminate());
 	}
 
-	function destroy() {
-		destroyed = true;
-		if (!closing) {
-			closing = Promise.withResolvers<void>();
-			closing.resolve();
+	destroy() {
+		this.#destroyed = true;
+		if (!this.#closing) {
+			this.#closing = Promise.withResolvers<void>();
+			this.#closing.resolve();
 		}
-		socket.destroy();
+		this.#socket.destroy();
 	}
 
 	/**
 	 * Destroys the socket because of an error that came with no query to give it to.
 	 *
-	 * @param error - the error, which becomes the cause of `closed`
+	 * @param error - the error, which becomes the cause of `#closed`
 	 */
-	function abandon(error: Failure) {
-		connection_error = error;
-		socket.destroy();
+	#abandon(error: Failure) {
+		this.#connection_error = error;
+		this.#socket.destroy();
 	}
 
-	function onclose(error: Error | null) {
-		if (closed) {
+	#onclose(error: Error | null) {
+		if (this.#closed) {
 			return;
 		}
 
-		out.take();
-		blocker = null;
-		fence = null;
-		const orderly = terminated && idle(),
-			head = sent[0],
+		this.#out.take();
+		this.#blocker = null;
+		this.#fence = null;
+		const orderly = this.#terminated && this.#idle(),
+			head = this.#sent[0],
 			fatal =
-				connection_error || (head && head.error && head.error.severity === "FATAL" && head.error);
+				this.#connection_error ||
+				(head && head.error && head.error.severity === "FATAL" && head.error);
 		const ended = Errors.connection(
-			destroyed ? "CONNECTION_DESTROYED" : "CONNECTION_CLOSED",
-			options,
-			ready.host,
-			ready.port,
+			this.#destroyed ? "CONNECTION_DESTROYED" : "CONNECTION_CLOSED",
+			this.#options,
+			this.#ready.host,
+			this.#ready.port,
 		);
-		closed = ended;
+		this.#closed = ended;
 		ended.cause = fatal || error || undefined;
-		log_close(error, fatal, orderly);
+		this.#log_close(error, fatal, orderly);
 		// A FATAL error that came with no query to give it to, such as from
 		// idle_in_transaction_session_timeout, is what ended the lease (if any)
 		let lease_error =
-			connection_error && connection_error.severity === "FATAL" ? connection_error : null;
-		sent.splice(0).forEach((x) => {
+			this.#connection_error && this.#connection_error.severity === "FATAL"
+				? this.#connection_error
+				: null;
+		this.#sent.splice(0).forEach((x) => {
 			if (user(x)) {
-				// The query fails with `closed`, so there is nothing left to cancel
+				// The query fails with `#closed`, so there is nothing left to cancel
 				if (x.cancel) {
 					x.cancel.resolve();
 				}
@@ -1407,34 +1444,38 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 				}
 			}
 			if (x.own) {
-				settle(x);
+				this.#settle(x);
 				// The lease (if any) rejects with the FATAL error that answered its head, as below
 				if (x === head && lease_error === null && x.error === fatal && !x.ends) {
 					lease_error = x.error;
 				}
 				return;
 			}
-			// The head's own FATAL error is copied too, because it may be `closed.cause`, which every
-			// copy of `closed` shares
+			// The head's own FATAL error is copied too, because it may be `#closed.cause`, which every
+			// copy of `#closed` shares
 			const cause = x === head && x.error && x.error.severity === "FATAL" ? x.error : ended,
 				copied = copy_error(cause);
 			// settle_error adds x's query to `copied`
-			settle_error(x, copied);
+			this.#settle_error(x, copied);
 			// Otherwise the lease rejects with the head's error, the head being the lease's own query.
 			// Not with a FATAL error for a statement that ends a transaction (such as COMMIT), which
-			// the server may have committed: then the lease rejects with `closed`, whose cause it is.
+			// the server may have committed: then the lease rejects with `#closed`, whose cause it is.
 			if (x === head && lease_error === null && (cause === ended || (cause === fatal && !x.ends))) {
 				lease_error = copied;
 			}
 		});
-		pending.splice(0).forEach((x) => (x.own ? settle(x) : settle_error(x, copy_error(ended))));
-		running.forEach((query) => query.settled || query.reject(decorate(query, copy_error(ended))));
-		running.clear();
-		open.clear();
-		if (closing) {
-			closing.resolve();
+		this.#pending
+			.splice(0)
+			.forEach((x) => (x.own ? this.#settle(x) : this.#settle_error(x, copy_error(ended))));
+		this.#running.forEach(
+			(query) => query.settled || query.reject(this.#decorate(query, copy_error(ended))),
+		);
+		this.#running.clear();
+		this.#open.clear();
+		if (this.#closing) {
+			this.#closing.resolve();
 		}
-		events.onclose(connection, ended, lease_error, orderly);
+		this.#events.onclose(this, ended, lease_error, orderly);
 	}
 
 	/**
@@ -1442,13 +1483,14 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 * at error for a protocol error, at info for a server's idle-session timeout that hit an idle
 	 * connection, and at warning otherwise (the callers get the errors).
 	 * @param error - the socket's error, if it failed
-	 * @param fatal - the server's FATAL error, or the error that abandon() closed the socket for
+	 * @param fatal - the server's FATAL error, or the error that #abandon() closed the socket for
 	 * @param orderly - whether Terminate was sent and nothing was in flight
 	 */
-	function log_close(error: Error | null, fatal: Failure | false | null, orderly: boolean) {
+	#log_close(error: Error | null, fatal: Failure | false | null, orderly: boolean) {
 		const lost =
-				sent.concat(pending).filter((x) => user(x) && !x.query.settled).length + running.size,
-			kind = connection.lease ? connection.lease.kind : null,
+				this.#sent.concat(this.#pending).filter((x) => user(x) && !x.query.settled).length +
+				this.#running.size,
+			kind = this.lease ? this.lease.kind : null,
 			held = kind === null ? "" : "held by " + lease_name(kind),
 			// What the close cost, or how long the connection had been idle
 			impact =
@@ -1458,30 +1500,30 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 						")"
 					: " after {idle} s idle",
 			properties: Record<string, unknown> = {
-				id: connection.id,
-				target: where,
+				id: this.id,
+				target: this.#where,
 				lost,
-				idle: tenths(timers.now() - idle_since),
+				idle: tenths(this.#timers.now() - this.#idle_since),
 			};
 
 		if (orderly) {
 			log.connection.debug("connection {id} to {target} closed: {why}", {
 				...properties,
-				why: close_reason ?? "close() called",
+				why: this.#close_reason ?? "close() called",
 			});
-		} else if (destroyed && !connection_error) {
+		} else if (this.#destroyed && !this.#connection_error) {
 			log.connection.debug("connection {id} to {target} destroyed" + impact, properties);
-		} else if (connection_error && connection_error.code === "CONNECT_TIMEOUT") {
+		} else if (this.#connection_error && this.#connection_error.code === "CONNECT_TIMEOUT") {
 			log.connection.warn(
 				"cancel request for connection {id} to {target} timed out after {connect_timeout} s; closed the connection, since the request could still arrive and cancel a later query" +
 					impact,
-				{ ...properties, connect_timeout: options.connect_timeout },
+				{ ...properties, connect_timeout: this.#options.connect_timeout },
 			);
-		} else if (connection_error && connection_error.severity !== "FATAL") {
+		} else if (this.#connection_error && this.#connection_error.severity !== "FATAL") {
 			log.connection.error("closed connection {id} to {target}" + impact + ": {reason}", {
 				...properties,
-				reason: reason(connection_error),
-				error: connection_error,
+				reason: reason(this.#connection_error),
+				error: this.#connection_error,
 			});
 		} else if (fatal) {
 			log_at(
@@ -1506,27 +1548,27 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		}
 	}
 
-	function decorate(query: Query, error: unknown) {
-		return query_error(error, query, options.debug);
+	#decorate(query: Query, error: unknown) {
+		return query_error(error, query, this.#options.debug);
 	}
 
-	function settle_error(x: Exchange, error: Error) {
+	#settle_error(x: Exchange, error: Error) {
 		if (x.kind === "describe") {
 			x.reject(error);
 		} else if (x.query && !x.query.settled) {
-			x.query.reject(decorate(x.query, error));
+			x.query.reject(this.#decorate(x.query, error));
 		}
 	}
 
-	function debug(query_text: string, values: Value[], oids: number[]) {
-		if (typeof options.debug === "function") {
-			options.debug(connection.id, query_text, values, oids);
+	#debug(query_text: string, values: Value[], oids: number[]) {
+		if (typeof this.#options.debug === "function") {
+			this.#options.debug(this.id, query_text, values, oids);
 		}
 	}
 
 	/** Fills in `trace`, the trace of exchange `x`, as `x` is written */
-	function wrote(x: UserExchange, trace: postgres.QueryTrace) {
-		traced++;
+	#wrote(x: UserExchange, trace: postgres.QueryTrace) {
+		this.#traced++;
 		if (x.kind === "simple") {
 			trace.query = x.text;
 			trace.statement = "";
@@ -1535,142 +1577,142 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			trace.query = origin.statement.text;
 			trace.statement = name_of(origin);
 		}
-		trace.parameters = options.debug ? x.query.parameters : undefined;
-		trace.connection = connection.id;
-		trace.host = connection.host;
-		trace.port = connection.port;
+		trace.parameters = this.#options.debug ? x.query.parameters : undefined;
+		trace.connection = this.id;
+		trace.host = this.host;
+		trace.port = this.port;
 		trace.sent = now();
 	}
 
-	function first() {
-		const x = sent[0];
+	#first() {
+		const x = this.#sent[0];
 		if (x && user(x) && x.trace && x.trace.firstByte === null) {
 			x.trace.firstByte = now();
 		}
 	}
 
-	function frame(type: number, x: Buffer, start: number, end: number) {
-		if (traced) {
-			first();
+	#frame(type: number, x: Buffer, start: number, end: number) {
+		if (this.#traced) {
+			this.#first();
 		}
 		try {
 			switch (type) {
 				case 68:
-					DataRow(x, start);
+					this.#DataRow(x, start);
 					break;
 				case 100:
-					CopyData(x, start, end);
+					this.#CopyData(x, start, end);
 					break;
 				case 90:
-					ReadyForQuery(x, start);
+					this.#ReadyForQuery(x, start);
 					break;
 				case 67:
-					CommandComplete(x, start, end);
+					this.#CommandComplete(x, start, end);
 					break;
 				case 50:
-					BindComplete();
+					this.#BindComplete();
 					break;
 				case 49:
-					ParseComplete();
+					this.#ParseComplete();
 					break;
 				case 51:
 					// CloseComplete: nothing to do
 					break;
 				case 116:
-					ParameterDescription(x, start);
+					this.#ParameterDescription(x, start);
 					break;
 				case 84:
-					RowDescription(x, start);
+					this.#RowDescription(x, start);
 					break;
 				case 110:
-					NoData();
+					this.#NoData();
 					break;
 				case 69:
-					ErrorResponse(x, start, end);
+					this.#ErrorResponse(x, start, end);
 					break;
 				case 115:
-					PortalSuspended();
+					this.#PortalSuspended();
 					break;
 				case 73:
-					EmptyQueryResponse();
+					this.#EmptyQueryResponse();
 					break;
 				case 65:
-					NotificationResponse(x, start);
+					this.#NotificationResponse(x, start);
 					break;
 				case 78:
-					NoticeResponse(x, start, end);
+					this.#NoticeResponse(x, start, end);
 					break;
 				case 83:
-					ParameterStatus(x, start);
+					this.#ParameterStatus(x, start);
 					break;
 				case 71:
-					CopyInResponse();
+					this.#CopyInResponse();
 					break;
 				case 72:
-					CopyOutResponse();
+					this.#CopyOutResponse();
 					break;
 				case 87:
-					CopyBothResponse();
+					this.#CopyBothResponse();
 					break;
 				case 99:
-					CopyDone();
+					this.#CopyDone();
 					break;
 				case 86:
-					unsupported("FunctionCallResponse");
+					this.#unsupported("FunctionCallResponse");
 					break;
 				case 118:
-					unsupported("NegotiateProtocolVersion");
+					this.#unsupported("NegotiateProtocolVersion");
 					break;
 			}
 		} catch (error) {
-			const item = sent[0],
+			const item = this.#sent[0],
 				failure = as_error(error);
 			if (item) {
 				// Not for what a parser or a transform of the application's threw
 				if (failure.code === "UNEXPECTED_MESSAGE") {
 					log.connection.error(
 						"protocol error on connection {id} to {target}; failing the query in flight: {reason}",
-						{ id: connection.id, target: where, reason: reason(failure), error: failure },
+						{ id: this.id, target: this.#where, reason: reason(failure), error: failure },
 					);
 				}
-				fail(item, failure);
+				this.#fail(item, failure);
 			} else {
-				abandon(failure);
+				this.#abandon(failure);
 			}
 		}
-		if (blocker && !holds(blocker, socket.serial)) {
-			blocker = null;
-			release();
+		if (this.#blocker && !holds(this.#blocker, this.#socket.serial)) {
+			this.#blocker = null;
+			this.#release();
 		}
-		if (out.length) {
-			schedule();
+		if (this.#out.length) {
+			this.#schedule();
 		}
 	}
 
-	function fail(x: Exchange, error: Failure) {
+	#fail(x: Exchange, error: Failure) {
 		x.error = x.error || error;
 		if (x.kind === "query") {
 			x.describing = false;
 		}
 		x.open = false;
-		sync(x);
+		this.#sync(x);
 	}
 
-	function unsupported(x: string) {
-		if (sent[0]) {
-			fail(sent[0], Errors.not_supported(x));
+	#unsupported(x: string) {
+		if (this.#sent[0]) {
+			this.#fail(this.#sent[0], Errors.not_supported(x));
 		}
 	}
 
 	/**
 	 * @param message - the message's name, for the error
 	 * @param kinds - the kinds of exchange that the server answers with the message
-	 * @returns the head of `sent`, which the server's `message` answers
+	 * @returns the head of `#sent`, which the server's `message` answers
 	 * @throws UNEXPECTED_MESSAGE if nothing is in flight, or the head is of another kind: the server
 	 *   broke the protocol, or this file has a bug
 	 */
-	function answered<K extends Exchange["kind"]>(message: string, kinds: readonly K[]) {
-		const x = sent[0];
+	#answered<K extends Exchange["kind"]>(message: string, kinds: readonly K[]) {
+		const x = this.#sent[0];
 		if (x === undefined) {
 			throw Errors.generic(
 				"UNEXPECTED_MESSAGE",
@@ -1686,8 +1728,8 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		return x as Extract<Exchange, { kind: K }>;
 	}
 
-	function ParseComplete() {
-		const x = answered("ParseComplete", answers.statement);
+	#ParseComplete() {
+		const x = this.#answered("ParseComplete", answers.statement);
 		// The only Parse of an exchange that prepares a statement is the one of that statement
 		if (x.kind === "query" && x.prepares) {
 			if (x.entry === null) {
@@ -1699,26 +1741,31 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		}
 	}
 
-	function BindComplete() {
-		answered("BindComplete", answers.bind).bound = true;
+	#BindComplete() {
+		this.#answered("BindComplete", answers.bind).bound = true;
 	}
 
-	function ParameterDescription(x: Buffer, start: number) {
-		answered("ParameterDescription", answers.statement).params = p.parameter_description(x, start);
-	}
-
-	function RowDescription(x: Buffer, start: number) {
-		received(
-			answered("RowDescription", answers.description),
-			p.row_description(x, start, 0, column),
+	#ParameterDescription(x: Buffer, start: number) {
+		this.#answered("ParameterDescription", answers.statement).params = p.parameter_description(
+			x,
+			start,
 		);
 	}
 
-	function NoData() {
-		received(answered("NoData", answers.statement), []);
+	#RowDescription(x: Buffer, start: number) {
+		this.#received(
+			this.#answered("RowDescription", answers.description),
+			p.row_description(x, start, 0, (name, table, number, type) =>
+				this.#column(name, table, number, type),
+			),
+		);
 	}
 
-	function received(x: QueryExchange | SimpleExchange | DescribeExchange, columns: Column[]) {
+	#NoData() {
+		this.#received(this.#answered("NoData", answers.statement), []);
+	}
+
+	#received(x: QueryExchange | SimpleExchange | DescribeExchange, columns: Column[]) {
 		if (x.kind === "simple" && x.result.command !== null) {
 			x.results.push(x.result);
 			x.result = new Result();
@@ -1732,18 +1779,18 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			x.learn = false;
 			if (x.entry && x.prepares) {
 				// A query whose types were all given: the entry was made with them
-				learned(x.entry, x.statement, x.query.wire.built.oids, columns);
+				this.#learned(x.entry, x.statement, x.query.wire.built.oids, columns);
 			}
 		}
 		if (x.describing) {
-			described(x);
+			this.#described(x);
 		}
 	}
 
-	function column(name: string, table: number, number: number, type: number): Column {
-		const parser = events.types.parser(type);
+	#column(name: string, table: number, number: number, type: number): Column {
+		const parser = this.#events.types.parser(type);
 		return {
-			name: transform.column.from ? transform.column.from(name) : name,
+			name: this.#transform.column.from ? this.#transform.column.from(name) : name,
 			parser: parser.identity ? null : parser,
 			decode: text_decoder(type, parser),
 			table,
@@ -1752,11 +1799,11 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		};
 	}
 
-	function DataRow(x: Buffer, start: number) {
-		const item = answered("DataRow", answers.rows),
+	#DataRow(x: Buffer, start: number) {
+		const item = this.#answered("DataRow", answers.rows),
 			{ query, columns } = item,
 			raw = query.is_raw,
-			from = raw !== true ? transform.value.from : null;
+			from = raw !== true ? this.#transform.value.from : null;
 		if (columns === null) {
 			throw Errors.generic("UNEXPECTED_MESSAGE", "A DataRow came before the RowDescription");
 		}
@@ -1804,7 +1851,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			}
 		}
 
-		const transformed = transform.row.from ? transform.row.from(row) : row;
+		const transformed = this.#transform.row.from ? this.#transform.row.from(row) : row;
 		if (query.for_each_fn) {
 			query.for_each_fn(transformed, result);
 		} else {
@@ -1812,14 +1859,14 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		}
 	}
 
-	function CommandComplete(x: Buffer, start: number, end: number) {
-		const item = answered("CommandComplete", answers.completion),
+	#CommandComplete(x: Buffer, start: number, end: number) {
+		const item = this.#answered("CommandComplete", answers.completion),
 			{ command, count } = p.command_complete(x, start, end),
 			result = item.result;
 
 		result.command = command;
 		result.count = count;
-		result.state = connection.backend;
+		result.state = this.backend;
 		if (item.kind === "internal") {
 			return;
 		}
@@ -1842,7 +1889,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		const cursor = item.kind === "query" ? item.cursor : item.origin.cursor;
 		if (cursor) {
 			if (unnamed_cursor(item)) {
-				sync(item);
+				this.#sync(item);
 			}
 			// Not the tag's count: a command such as SHOW has rows, but no count in its tag
 			if (result.length) {
@@ -1851,31 +1898,31 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		}
 	}
 
-	function unsafe(item: Exchange) {
+	#unsafe(item: Exchange) {
 		log.connection.warn(
 			"query on pooled connection {id} to {target} left a transaction block open; rolling it back and rejecting the queries in flight (UNSAFE_TRANSACTION); use sql.begin() or sql.reserve(); sql: {text}",
-			{ id: connection.id, target: where, text: excerpt(text_of(item)) },
+			{ id: this.id, target: this.#where, text: excerpt(text_of(item)) },
 		);
-		rolling = true;
+		this.#rolling = true;
 		item.own = unsafe_transaction();
-		for (const x of sent) {
+		for (const x of this.#sent) {
 			if (x.kind !== "local") {
 				x.own = unsafe_transaction();
 			}
 		}
-		pending.unshift(InternalExchange());
+		this.#pending.unshift(InternalExchange());
 	}
 
-	function EmptyQueryResponse() {
-		const item = answered("EmptyQueryResponse", answers.query);
+	#EmptyQueryResponse() {
+		const item = this.#answered("EmptyQueryResponse", answers.query);
 		if (item.kind === "simple") {
 			item.results.push(item.result);
 			item.result = new Result();
 		}
 	}
 
-	function PortalSuspended() {
-		const item = answered("PortalSuspended", answers.cursor);
+	#PortalSuspended() {
+		const item = this.#answered("PortalSuspended", answers.cursor);
 		if (item.kind === "query" && !is_cursor(item)) {
 			throw Errors.generic(
 				"UNEXPECTED_MESSAGE",
@@ -1883,50 +1930,50 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			);
 		}
 		if (unnamed_cursor(item)) {
-			void resume(item);
+			void this.#resume(item);
 		} else {
 			item.suspended = true;
 		}
 	}
 
 	/**
-	 * Gives the cursor's callback the rows of exchange `item`, the head of `sent`, and then, by
+	 * Gives the cursor's callback the rows of exchange `item`, the head of `#sent`, and then, by
 	 * what the callback returned, fetches the next rows or closes the portal. Async, so its errors
-	 * cannot reach frame()'s catch: it fails `item` with them itself.
+	 * cannot reach #frame()'s catch: it fails `item` with them itself.
 	 */
-	async function resume(item: CursorExchange) {
+	async #resume(item: CursorExchange) {
 		try {
 			item.awaiting = true;
 			const next = await cursor_callback(item.query)(item.result);
 			item.awaiting = false;
 			item.result = new Result();
-			if (closed || item.synced || sent[0] !== item) {
+			if (this.#closed || item.synced || this.#sent[0] !== item) {
 				return;
 			}
 			if (item.query.aborted) {
 				throw item.query.aborted;
 			}
 			if (next === CLOSE) {
-				p.close(out, "P", "");
-				sync(item);
+				p.close(this.#out, "P", "");
+				this.#sync(item);
 			} else {
-				p.execute(out, "", item.cursor.rows);
-				p.flush(out);
-				schedule();
+				p.execute(this.#out, "", item.cursor.rows);
+				p.flush(this.#out);
+				this.#schedule();
 			}
 		} catch (error) {
 			item.awaiting = false;
-			if (closed || item.synced || sent[0] !== item) {
+			if (this.#closed || item.synced || this.#sent[0] !== item) {
 				return;
 			}
-			fail(item, as_error(error));
+			this.#fail(item, as_error(error));
 		}
 
-		refresh();
+		this.#refresh();
 	}
 
-	function ErrorResponse(x: Buffer, start: number, end: number) {
-		const item = sent[0],
+	#ErrorResponse(x: Buffer, start: number, end: number) {
+		const item = this.#sent[0],
 			error = Errors.postgres(p.error(x, start, end)),
 			// The class of the SQLSTATE: 53 is insufficient resources (disk full, out of memory), 58
 			// a system error (I/O), XX an internal error (corruption): the server's trouble, not the query's
@@ -1934,7 +1981,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 
 		if (klass === "53" || klass === "58" || klass === "XX") {
 			// At most once per `logged_every_ms` for the whole pool: a full disk fails every write
-			const hit = events.trouble.hit(timers.now());
+			const hit = this.#events.trouble.hit(this.#timers.now());
 			if (hit !== null) {
 				log.connection.error(
 					"server reports {what} on connection {id} to {target}" +
@@ -1949,8 +1996,8 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 								: klass === "58"
 									? "a system error"
 									: "an internal error",
-						id: connection.id,
-						target: where,
+						id: this.id,
+						target: this.#where,
 						suppressed: hit.count - 1,
 						since: hit.since,
 						reason: reason(error),
@@ -1960,20 +2007,20 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			}
 		}
 		if (!item) {
-			connection_error = error;
+			this.#connection_error = error;
 			return;
 		}
 
 		// First, so that the stream's destroy knows that the server has already failed the COPY
-		fail(item, error);
+		this.#fail(item, error);
 		if (item.kind === "query" || item.kind === "simple") {
 			const stream = item.stream;
 			if (stream) {
 				// A turn later: a stream that came in the same read as this error has not reached the
 				// caller yet, so an error event now would not have a listener and would crash the
-				// process. A writable refuses what is written meanwhile (see writable()).
+				// process. A writable refuses what is written meanwhile (see #writable()).
 				item.stream = null;
-				timers.setImmediate(() => stream.destroy(error));
+				this.#timers.setImmediate(() => stream.destroy(error));
 			}
 			if (item.final) {
 				item.final(error);
@@ -1982,62 +2029,72 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		}
 	}
 
-	function ReadyForQuery(x: Buffer, start: number) {
-		status = p.ready_for_query(x, start);
-		frames.own(false);
-		const item = sent.shift();
+	#ReadyForQuery(x: Buffer, start: number) {
+		this.#status = p.ready_for_query(x, start);
+		this.#frames.own(false);
+		const item = this.#sent.shift();
 		if (item === undefined) {
 			throw Errors.generic(
 				"UNEXPECTED_MESSAGE",
 				"A ReadyForQuery came while nothing was in flight",
 			);
 		}
-		if (options.scheduler) {
-			timed(item);
+		if (this.#options.scheduler) {
+			this.#timed(item);
 		}
 		item.done = true;
 		item.open = false;
 		if (user(item) && item.trace) {
-			traced--;
+			this.#traced--;
 		}
 		if (item.kind === "internal") {
-			rolling = false;
+			this.#rolling = false;
 		}
-		if (status !== "I" && !rolling && !item.lease && !connection.lease && options.max !== 1) {
-			unsafe(item);
+		if (
+			this.#status !== "I" &&
+			!this.#rolling &&
+			!item.lease &&
+			!this.lease &&
+			this.#options.max !== 1
+		) {
+			this.#unsafe(item);
 		}
-		if (blocker === item) {
-			blocker = null;
+		if (this.#blocker === item) {
+			this.#blocker = null;
 		}
-		settle(item);
-		for (let settled = sent[0]; settled && settled.kind === "local"; settled = sent[0]) {
-			sent.shift();
-			settle(settled);
+		this.#settle(item);
+		for (
+			let settled = this.#sent[0];
+			settled && settled.kind === "local";
+			settled = this.#sent[0]
+		) {
+			this.#sent.shift();
+			this.#settle(settled);
 		}
-		const next = sent[0];
+		const next = this.#sent[0];
 		if (next === undefined) {
-			idle_since = timers.now();
+			this.#idle_since = this.#timers.now();
 		} else {
-			headed(next, timers.now());
+			this.#headed(next, this.#timers.now());
 		}
 		if (next && user(next)) {
 			next.query.active = true;
 			const { cancel: requested } = next;
 			if (requested && next.kind !== "local") {
-				stop(next).then(() => requested.resolve(), requested.reject);
+				this.#stop(next).then(() => requested.resolve(), requested.reject);
 			}
 		}
-		release();
+		this.#release();
 
-		notify_ready();
+		this.#notify_ready();
 	}
 
 	/**
 	 * Settles exchange `x`, which the server has finished answering (or which wrote nothing, or whose
 	 * connection closed). Its query, or the caller of a describe, gets `x.own` if `x` has one, or
-	 * else `x.error`, or else the result; unless recover() runs the query again.
+	 * else `x.error`, or else the result; unless #recover() runs the query again.
 	 */
-	function settle(x: Exchange) {
+	#settle(x: Exchange) {
 		if (x.kind === "internal") {
 			return;
 		}
@@ -2052,31 +2109,31 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return;
 		}
 
-		// The cache is put right whatever `x` settles with, and before unfence() lets other exchanges
+		// The cache is put right whatever `x` settles with, and before #unfence() lets other exchanges
 		// be written, which would use it. A query that runs again doesn't have a cursor or an error
 		// of its own, so nothing below is for it.
-		if (x.kind === "query" && x.error && recover(x, x.error)) {
+		if (x.kind === "query" && x.error && this.#recover(x, x.error)) {
 			return;
 		}
 		const { query } = x,
 			origin = cursor_of(x),
 			waiting = (x.kind === "query" || x.kind === "step") && x.suspended;
 		if (origin && (x.own || x.error || !waiting)) {
-			unfence(origin);
+			this.#unfence(origin);
 		}
 
 		if (x.own) {
-			query.reject(decorate(query, x.own));
+			query.reject(this.#decorate(query, x.own));
 			return;
 		}
 
 		if (x.error) {
-			settle_error(x, x.error);
+			this.#settle_error(x, x.error);
 			return;
 		}
 
 		if ((x.kind === "query" || x.kind === "step") && x.suspended) {
-			suspended(x);
+			this.#suspended(x);
 			return;
 		}
 
@@ -2084,30 +2141,30 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		if (last) {
 			last.then(
 				() => query.settled || finish(x),
-				(error) => query.settled || query.reject(decorate(query, error)),
+				(error) => query.settled || query.reject(this.#decorate(query, error)),
 			);
 		} else if (!query.settled) {
 			finish(x);
 		}
 	}
 
-	function unfence(cursor: CursorExchange) {
-		if (!open.delete(cursor) || open.size || !fence) {
+	#unfence(cursor: CursorExchange) {
+		if (!this.#open.delete(cursor) || this.#open.size || !this.#fence) {
 			return;
 		}
-		fence = null;
-		release();
+		this.#fence = null;
+		this.#release();
 	}
 
 	/**
 	 * Makes the cache, and the pool's name for the statement, fit the error of query exchange `x`;
 	 * and queues a new exchange for the query of `x` if the error may come from the cached
-	 * statement, and not from the query, and `x` can be run again (see retryable()).
+	 * statement, and not from the query, and `x` can be run again (see #retryable()).
 	 * @param error - `x.error`: what the server answered `x` with, or what the client threw as it
 	 *   read the answer (a `transform.column.from`, say), which is treated like the server's
 	 * @returns whether a new exchange was queued; if not, the caller rejects the query
 	 */
-	function recover(x: QueryExchange, error: Failure) {
+	#recover(x: QueryExchange, error: Failure) {
 		const { entry } = x;
 		if (!entry) {
 			return false;
@@ -2116,7 +2173,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		// An entry left in the cache would stay "parsing", so a later query of the statement would
 		// either throw STATEMENT_PENDING or parse the unnamed statement, every time
 		if (unparsed(x)) {
-			drop(entry);
+			this.#drop(entry);
 			if (error.code !== "42P05") {
 				return false;
 			}
@@ -2125,7 +2182,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			if (x.statement.name === entry.name) {
 				x.statement.name += "_";
 			}
-			return again_warned(
+			return this.#again_warned(
 				x,
 				entry,
 				"prepared statement {name} already exists on connection {id} to {target}; preparing its statement under another name from now on (behind a pooler that shares server connections, set prepare: false)",
@@ -2143,8 +2200,8 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		// plans the statement, and running the query again would repeat what the function did that an
 		// error doesn't undo, such as advancing a sequence.
 		if (missed(x)) {
-			drop(entry);
-			return again_warned(
+			this.#drop(entry);
+			return this.#again_warned(
 				x,
 				entry,
 				"prepared statement {name} no longer exists on connection {id} to {target}; preparing it again when it is next used",
@@ -2153,46 +2210,46 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 
 		// Any other error before BindComplete may mean that the statement no longer fits what the
 		// server has now. A query that runs again finds out, from a new description (see
-		// bind_described()); for one that doesn't, the statement is taken to be stale. Unless `x`
+		// #bind_described()); for one that doesn't, the statement is taken to be stale. Unless `x`
 		// prepared the statement itself: then the server described it for `x`, and the error may
-		// not even answer a Bind (see described(), which may write a refused query instead).
-		if (!retryable(x)) {
+		// not even answer a Bind (see #described(), which may write a refused query instead).
+		if (!this.#retryable(x)) {
 			if (!x.prepares) {
-				stale(entry);
+				this.#stale(entry);
 			}
 			return false;
 		}
 		log.connection.debug(
 			"re-describing statement {name} on connection {id} to {target} to decide whether to retry the query: {reason}",
-			{ name: entry.name, id: connection.id, target: where, reason: reason(error), error },
+			{ name: entry.name, id: this.id, target: this.#where, reason: reason(error), error },
 		);
-		again(x, error);
+		this.#again(x, error);
 		return true;
 	}
 
 	/**
-	 * Logs `template`, and runs `x` again if it can be run again (see retryable()).
+	 * Logs `template`, and runs `x` again if it can be run again (see #retryable()).
 	 * @param entry - the entry of `x`, whose name the server refused or didn't find
 	 * @param template - the line, with `{name}` for the entry's name, and `{id}` and `{target}` for
 	 *   the connection's; `retrying` is added to its properties
 	 * @returns whether `x` runs again
 	 */
-	function again_warned(x: QueryExchange, entry: Entry, template: string) {
-		const retrying = retryable(x);
+	#again_warned(x: QueryExchange, entry: Entry, template: string) {
+		const retrying = this.#retryable(x);
 		log.connection.warn(template, {
 			name: entry.name,
-			id: connection.id,
-			target: where,
+			id: this.id,
+			target: this.#where,
 			retrying,
 		});
 		if (retrying) {
-			again(x, null);
+			this.#again(x, null);
 		}
 		return retrying;
 	}
 
-	function stale(entry: Entry) {
-		if (prepared.get(entry.name) === entry) {
+	#stale(entry: Entry) {
+		if (this.prepared.get(entry.name) === entry) {
 			entry.state = "stale";
 		}
 	}
@@ -2204,7 +2261,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 *   isn't closing. And nothing else is in flight on it, unless `x` is a query of the pool (not
 	 *   of a lease) and the pool may have more than one connection.
 	 */
-	function retryable(x: QueryExchange) {
+	#retryable(x: QueryExchange) {
 		return (
 			!x.own &&
 			!x.retried &&
@@ -2212,14 +2269,14 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			!x.query.cancelled &&
 			x.cursor === null &&
 			!x.streaming &&
-			x.lease === connection.lease &&
-			status === "I" &&
-			!closing &&
-			(sent.length === 0 || (!x.lease && options.max !== 1))
+			x.lease === this.lease &&
+			this.#status === "I" &&
+			!this.#closing &&
+			(this.#sent.length === 0 || (!x.lease && this.#options.max !== 1))
 		);
 	}
 
-	function again(x: QueryExchange, original: Failure | null) {
+	#again(x: QueryExchange, original: Failure | null) {
 		const retry = QueryExchange(x.query, x.lease, x.statement);
 		retry.ends = x.ends;
 		retry.retried = true;
@@ -2227,13 +2284,13 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		retry.previous = x.entry;
 		retry.cost = x.cost;
 
-		if (sent.length) {
-			queue(retry);
+		if (this.#sent.length) {
+			this.#queue(retry);
 			return;
 		}
 
-		pending.unshift(retry);
-		release();
+		this.#pending.unshift(retry);
+		this.#release();
 	}
 
 	/**
@@ -2241,31 +2298,31 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 * portal PortalSuspended has suspended; then queues the next step: an Execute, or the Close that
 	 * what the callback returned or threw asks for.
 	 */
-	function suspended(x: QueryExchange | StepExchange) {
+	#suspended(x: QueryExchange | StepExchange) {
 		const origin = x.kind === "step" ? x.origin : is_cursor(x) ? x : null,
 			{ query } = x;
 		if (origin === null) {
-			// PortalSuspended() refuses such a query, so this does not happen
-			query.reject(decorate(query, new Error("Bug: a suspended query without a cursor")));
+			// #PortalSuspended() refuses such a query, so this does not happen
+			query.reject(this.#decorate(query, new Error("Bug: a suspended query without a cursor")));
 			return;
 		}
 
-		running.add(query);
+		this.#running.add(query);
 
 		new Promise((r) => r(cursor_callback(query)(x.result))).then(
 			(next) => {
-				running.delete(query);
+				this.#running.delete(query);
 				if (query.settled) {
-					return unfence(origin);
+					return this.#unfence(origin);
 				}
-				queue(StepExchange(origin, next === CLOSE || !!query.aborted, query.aborted || null));
+				this.#queue(StepExchange(origin, next === CLOSE || !!query.aborted, query.aborted || null));
 			},
 			(error) => {
-				running.delete(query);
+				this.#running.delete(query);
 				if (query.settled) {
-					return unfence(origin);
+					return this.#unfence(origin);
 				}
-				queue(StepExchange(origin, true, as_error(error)));
+				this.#queue(StepExchange(origin, true, as_error(error)));
 			},
 		);
 	}
@@ -2277,10 +2334,10 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 * @throws the step's failure, or UNSAFE_TRANSACTION for a step that would read from a cursor
 	 *   whose transaction has ended
 	 */
-	function stepped(x: StepExchange) {
+	#stepped(x: StepExchange) {
 		const { origin } = x;
 
-		if (connection.lease !== origin.lease || origin.epoch !== epoch) {
+		if (this.lease !== origin.lease || origin.epoch !== this.#epoch) {
 			if (x.failure) {
 				throw x.failure;
 			}
@@ -2292,49 +2349,49 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 
 		x.own = x.failure;
 		if (x.end) {
-			p.close(out, "P", origin.cursor.portal);
+			p.close(this.#out, "P", origin.cursor.portal);
 		} else {
-			p.execute(out, origin.cursor.portal, origin.cursor.rows);
+			p.execute(this.#out, origin.cursor.portal, origin.cursor.rows);
 		}
-		sync(x);
+		this.#sync(x);
 		return null;
 	}
 
-	function NotificationResponse(x: Buffer, start: number) {
+	#NotificationResponse(x: Buffer, start: number) {
 		const { pid, channel, payload } = p.notification(x, start);
 		log.connection.trace(
 			"received notification on channel {channel} from backend pid {pid} on connection {id} ({bytes} payload bytes)",
-			() => ({ channel, pid, id: connection.id, bytes: Buffer.byteLength(payload) }),
+			() => ({ channel, pid, id: this.id, bytes: Buffer.byteLength(payload) }),
 		);
-		if (events.onnotify) {
-			guard("onnotify", events.onnotify, channel, payload, pid);
+		if (this.#events.onnotify) {
+			this.#guard("onnotify", this.#events.onnotify, channel, payload, pid);
 		}
 	}
 
-	function NoticeResponse(x: Buffer, start: number, end: number) {
+	#NoticeResponse(x: Buffer, start: number, end: number) {
 		const notice = p.error(x, start, end),
 			channel = channels.notice;
 		if (channel && listened(channel)) {
 			channel.publish({
 				notice,
-				connection: connection.id,
-				host: connection.host,
-				port: connection.port,
-				database: options.database,
+				connection: this.id,
+				host: this.host,
+				port: this.port,
+				database: this.#options.database,
 			});
 		}
-		if (options.onnotice) {
-			guard("onnotice", options.onnotice, notice);
-		} else if (options.onnotice !== false) {
-			log_notice(notice, "on connection {id} to {target}", { id: connection.id, target: where });
+		if (this.#options.onnotice) {
+			this.#guard("onnotice", this.#options.onnotice, notice);
+		} else if (this.#options.onnotice !== false) {
+			log_notice(notice, "on connection {id} to {target}", { id: this.id, target: this.#where });
 		}
 	}
 
-	function ParameterStatus(x: Buffer, start: number) {
+	#ParameterStatus(x: Buffer, start: number) {
 		const [k, v] = p.parameter_status(x, start);
-		connection.parameters[k] = v;
-		if (events.onparameter) {
-			events.onparameter(k, v, connection);
+		this.parameters[k] = v;
+		if (this.#events.onparameter) {
+			this.#events.onparameter(k, v, this);
 		}
 	}
 
@@ -2343,25 +2400,25 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 * throws does not break the connection.
 	 * @param name - the handler's option, such as `onnotify`
 	 */
-	function guard<A extends unknown[]>(name: string, fn: (...xs: A) => void, ...xs: A) {
+	#guard<A extends unknown[]>(name: string, fn: (...xs: A) => void, ...xs: A) {
 		guarded(
 			log.connection,
 			"{handler} handler threw on connection {id} to {target}",
-			{ handler: name, id: connection.id, target: where },
+			{ handler: name, id: this.id, target: this.#where },
 			fn,
 			...xs,
 		);
 	}
 
 	/**
-	 * Logs the exchange at the head of `sent`, if the server has not finished it (sent no
+	 * Logs the exchange at the head of `#sent`, if the server has not finished it (sent no
 	 * ReadyForQuery) for `unanswered_ms` since it became the head, and again every
 	 * `unanswered_again_ms`; the pool's watchdog calls this. Not a COPY stream or a cursor, which
 	 * wait for the application as much as for the server.
-	 * @param t - now, by `timers.now()`
+	 * @param t - now, by `#timers.now()`
 	 */
-	function unanswered(t: number) {
-		const x = sent[0];
+	unanswered(t: number) {
+		const x = this.#sent[0];
 		if (
 			x === undefined ||
 			!user(x) ||
@@ -2379,36 +2436,36 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		x.reported = t;
 		log.query.warn(
 			"query on connection {id} to {target} running for {secs} s" +
-				(sent.length > 1 ? ", {behind} more queued behind it" : "") +
+				(this.#sent.length > 1 ? ", {behind} more queued behind it" : "") +
 				": {text}",
 			{
-				id: connection.id,
-				target: where,
+				id: this.id,
+				target: this.#where,
 				secs: tenths(t - x.headed),
-				behind: sent.length - 1,
+				behind: this.#sent.length - 1,
 				text: excerpt(text_of(x)),
 			},
 		);
 	}
 
 	/** Resumes reading the socket, if a COPY stream's back-pressure paused it. */
-	function unpause() {
-		if (!frames.paused) {
+	#unpause() {
+		if (!this.#frames.paused) {
 			return;
 		}
-		frames.resume();
-		if (!frames.paused) {
-			socket.resume();
+		this.#frames.resume();
+		if (!this.#frames.paused) {
+			this.#socket.resume();
 		}
 	}
 
 	/**
 	 * @returns whether the COPY of exchange `item` is still in progress: `item` is the
-	 * head of `sent` (which is empty once the connection has closed), and its
+	 * head of `#sent` (which is empty once the connection has closed), and its
 	 * stream is still attached
 	 */
-	function in_progress(item: CopyExchange) {
-		return !!item.stream && sent[0] === item;
+	#in_progress(item: CopyExchange) {
+		return !!item.stream && this.#sent[0] === item;
 	}
 
 	/**
@@ -2418,13 +2475,13 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 * written behind the COPY, so only a COPY in progress that is the first
 	 * statement of its query, outside a transaction block, with nothing behind it.
 	 */
-	function cancellable(item: CopyExchange) {
+	#cancellable(item: CopyExchange) {
 		return (
-			in_progress(item) &&
-			status === "I" &&
+			this.#in_progress(item) &&
+			this.#status === "I" &&
 			!item.error &&
 			!(item.kind === "simple" && item.results.length) &&
-			nothing_behind(item)
+			this.#nothing_behind(item)
 		);
 	}
 
@@ -2435,12 +2492,12 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 *
 	 * @param item the exchange whose COPY the stream belonged to
 	 */
-	function discard(item: CopyExchange) {
-		const reading = in_progress(item);
+	#discard(item: CopyExchange) {
+		const reading = this.#in_progress(item);
 		item.stream = null;
 		if (reading) {
-			frames.own(false);
-			unpause();
+			this.#frames.own(false);
+			this.#unpause();
 		}
 	}
 
@@ -2450,115 +2507,115 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 * with `message`. A COPY BOTH ends with CopyDone, because walsender, the server
 	 * of COPY BOTH, takes CopyFail as a FATAL error.
 	 */
-	function end_copy(item: CopyExchange, message: string) {
+	#end_copy(item: CopyExchange, message: string) {
 		if (item.copy === "both") {
-			p.copy_done(out);
+			p.copy_done(this.#out);
 		} else {
-			p.copy_fail(out, message);
+			p.copy_fail(this.#out, message);
 		}
 		item.copied = true;
 		item.open = false;
-		schedule(true);
+		this.#schedule(true);
 	}
 
-	function write_data(chunk: Buffer | string, callback: () => void) {
-		p.copy_data(out, chunk);
-		if (flush()) {
+	#write_data(chunk: Buffer | string, callback: () => void) {
+		p.copy_data(this.#out, chunk);
+		if (this.#flush()) {
 			callback();
 		} else {
-			drained = callback;
+			this.#drained = callback;
 		}
 	}
 
-	function writable(item: CopyExchange): Stream.WritableOptions {
+	#writable(item: CopyExchange): Stream.WritableOptions {
 		return {
 			autoDestroy: true,
-			write(chunk, encoding, callback) {
+			write: (chunk, encoding, callback) => {
 				// After the server failed the COPY, data would go out behind it
 				if (item.error) {
 					callback(item.error);
 					return;
 				}
-				write_data(chunk, callback);
+				this.#write_data(chunk, callback);
 			},
-			destroy(error, callback) {
+			destroy: (error, callback) => {
 				callback(error);
-				discard(item);
-				if (!item.copied && !closed && !item.error) {
-					end_copy(item, (error || "The COPY stream was destroyed") + "");
-					refresh();
+				this.#discard(item);
+				if (!item.copied && !this.#closed && !item.error) {
+					this.#end_copy(item, (error || "The COPY stream was destroyed") + "");
+					this.#refresh();
 				}
 			},
-			final(callback) {
+			final: (callback) => {
 				if (item.error) {
 					callback(item.error);
 					return;
 				}
-				p.copy_done(out);
+				p.copy_done(this.#out);
 				item.copied = true;
 				item.open = false;
 				item.final = callback;
-				schedule(true);
-				refresh();
+				this.#schedule(true);
+				this.#refresh();
 			},
 		};
 	}
 
-	function CopyInResponse() {
-		const item = answered("CopyInResponse", answers.query);
+	#CopyInResponse() {
+		const item = this.#answered("CopyInResponse", answers.query);
 		item.copy = "in";
 		// The server holds back a cancel request while it waits for COPY data, so a
 		// cancelled COPY FROM ends with CopyFail
 		if (item.stopped) {
-			return end_copy(item, "canceling statement due to user request");
+			return this.#end_copy(item, "canceling statement due to user request");
 		}
-		item.stream = new Stream.Writable(writable(item));
+		item.stream = new Stream.Writable(this.#writable(item));
 		item.query.resolve(item.stream);
 	}
 
-	function readable(item: CopyExchange) {
+	#readable(item: CopyExchange) {
 		return () => {
 			item.wanted = true;
-			unpause();
+			this.#unpause();
 		};
 	}
 
-	function CopyOutResponse() {
-		const item = answered("CopyOutResponse", answers.query);
+	#CopyOutResponse() {
+		const item = this.#answered("CopyOutResponse", answers.query);
 		item.copy = "out";
 		item.stream = new Stream.Readable({
-			read: readable(item),
-			destroy(error, callback) {
+			read: this.#readable(item),
+			destroy: (error, callback) => {
 				// Before the discard, so that the hold of the cancel also covers what resuming the
 				// socket finishes: the end of this COPY, and the release of the next query
-				if (cancellable(item)) {
-					stop(item).catch(noop);
+				if (this.#cancellable(item)) {
+					this.#stop(item).catch(noop);
 				}
-				discard(item);
+				this.#discard(item);
 				callback(error);
 			},
 		});
 		item.open = false;
-		frames.own(true);
+		this.#frames.own(true);
 		item.query.resolve(item.stream);
 	}
 
-	function CopyBothResponse() {
-		const item = answered("CopyBothResponse", answers.query);
+	#CopyBothResponse() {
+		const item = this.#answered("CopyBothResponse", answers.query);
 		item.copy = "both";
 		// The server holds back a cancel request while it waits for COPY data, so a
 		// cancelled COPY BOTH ends with CopyDone, which fails nothing
 		if (item.stopped) {
 			item.error = item.error || Errors.canceled();
-			return end_copy(item, "canceling statement due to user request");
+			return this.#end_copy(item, "canceling statement due to user request");
 		}
-		item.stream = new Stream.Duplex({ ...writable(item), read: readable(item) });
-		frames.own(true);
+		item.stream = new Stream.Duplex({ ...this.#writable(item), read: this.#readable(item) });
+		this.#frames.own(true);
 		item.query.resolve(item.stream);
 	}
 
-	function CopyData(x: Buffer, start: number, end: number) {
-		const item = answered("CopyData", answers.query);
+	#CopyData(x: Buffer, start: number, end: number) {
+		const item = this.#answered("CopyData", answers.query);
 
 		if (!item.stream) {
 			return;
@@ -2567,18 +2624,18 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		item.wanted = false;
 		if (
 			!(item.stream as Stream.Readable).push(
-				frames.owns(x) ? x.subarray(start + 5, end) : Buffer.from(x.subarray(start + 5, end)),
+				this.#frames.owns(x) ? x.subarray(start + 5, end) : Buffer.from(x.subarray(start + 5, end)),
 			) &&
 			!item.wanted
 		) {
-			frames.pause();
-			socket.pause();
+			this.#frames.pause();
+			this.#socket.pause();
 		}
 	}
 
-	function CopyDone() {
-		frames.own(false);
-		const item = answered("CopyDone", answers.query);
+	#CopyDone() {
+		this.#frames.own(false);
+		const item = this.#answered("CopyDone", answers.query);
 		if (item.stream) {
 			(item.stream as Stream.Readable).push(null);
 		}
@@ -2690,7 +2747,7 @@ function usable(
  * @param x - a query exchange that has been written
  * @returns the name of the prepared statement that `x` uses on the server: its entry's, or ""
  *   for the unnamed statement. `x.statement.name` is not it: that is the name that the pool gives
- *   to the next named Parse, which recover() on any connection may change, and which an exchange
+ *   to the next named Parse, which #recover() on any connection may change, and which an exchange
  *   that runs the unnamed statement doesn't use.
  */
 function name_of(x: QueryExchange) {
@@ -2983,7 +3040,7 @@ function Entry(name: string, oids: number[] | null): Entry {
 		name,
 		oids,
 		columns: null,
-		// What binary_columns() gives for `columns`, once they are known
+		// What #binary_columns() gives for `columns`, once they are known
 		binary: null,
 		serializers: null,
 		state: "parsing",
@@ -3034,8 +3091,8 @@ function read(state: Shape, array: boolean, from: From) {
  * @param array - whether the reader gives the row as an array of its values, else as an object
  * @param from - the transform of each value, if any
  * @returns a reader of a row of `columns`, which starts at the first column's length in a DataRow
- *   and reads each value as DataRow() reads it when no reader is compiled; a column named
- *   `__proto__` becomes an own property of the row, as in DataRow(). Throws where code may not be
+ *   and reads each value as #DataRow() reads it when no reader is compiled; a column named
+ *   `__proto__` becomes an own property of the row, as in #DataRow(). Throws where code may not be
  *   made from text (a Content Security Policy), after which read() compiles nothing more.
  */
 export function compile(columns: Column[], array: boolean, from: From) {

@@ -835,7 +835,7 @@ export class Pool {
 			return this.#finishing();
 		}
 
-		const c: Pooled = Object.assign(Connection(ready, this.#options, this.#events), {
+		const c: Pooled = Object.assign(new Connection(ready, this.#options, this.#events), {
 			index: ready.index || 0,
 			loading: false,
 			idle_since: 0,
