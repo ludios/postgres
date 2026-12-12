@@ -1,5 +1,6 @@
-# Commits that only reformatted code; `git blame` skips them when
-# blame.ignoreRevsFile is set to this file (GitHub reads it by default).
+# Commits that only reformatted or moved code; `git blame` skips them
+# when blame.ignoreRevsFile is set to this file (GitHub reads it by
+# default).
 
 # Format all JS with oxfmt
 6e4c55c2b9f155a05880c1ed03438fee4646cd9a
@@ -14,3 +15,21 @@
 27f3790bec8ab6c856e707d1bc5b8c9a9b5bffd4
 # tests/: unwrap the test() calls that no longer pass an options object
 5e28a77b61e6516aa48310837a416ea9f028b450
+
+# Order the members of each class so that each is below what it calls
+8fe1a7997d2bd3ea96a08f8c0c322c9160fadf9e
+2803677342df5d63db1291e6aea109fa779a2528
+9453c7095a0448801a5d9ff8817ce7f70edee6c7
+16182310ef53109feb38f3b3dcb23e05d594fd65
+bf63dcb5fbc48a2d36ac920d2d4fcc97768c2a76
+6c1342a968c41118a933e6c331833e0cf58a8694
+fbe0863c71ad7e85bd0bc89a040ec4b09f46a738
+e166db09995da2e2310b54210d614033afe7a37e
+e4fa9235327679aaa113323f1832e6a20cccf94e
+f5c5a64448d1d5ceabcf7196acddc0876e6c4c1e
+231813294b4d612ed5a1575a0a4096cd03fc29d4
+8f79c88e16df50cbd0059a85f343f71f7c53fd88
+5ca9719f4e82be602d87545ac0307241cb68f85b
+78aefdd2601ea804a884639bb82b7a81e90a6f76
+5a33b6010eb925358ee78a9f44b0618880270566
+7f3c8e10744f5bf4eaeb503b7787ed70921e851e
