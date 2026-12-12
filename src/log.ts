@@ -232,6 +232,12 @@ export class Throttle {
 		return this.count !== 0;
 	}
 
+	private take(t: number) {
+		const x = { count: this.count, since: this.at === null ? 0 : tenths(t - this.at) };
+		this.count = 0;
+		return x;
+	}
+
 	/**
 	 * Counts an event.
 	 * @param t - now
@@ -270,12 +276,6 @@ export class Throttle {
 	 */
 	drain(t: number) {
 		return this.count !== 0 ? this.take(t) : null;
-	}
-
-	private take(t: number) {
-		const x = { count: this.count, since: this.at === null ? 0 : tenths(t - this.at) };
-		this.count = 0;
-		return x;
 	}
 }
 
