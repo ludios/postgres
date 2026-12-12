@@ -159,41 +159,55 @@ export default class Subscribe {
 		};
 	}
 
-	async subscribe(
-		event: string,
-		fn: Subscriber["fn"],
-		onsubscribe: () => void = noop,
-		onerror?: Subscriber["onerror"],
-	) {
-		event = parse_event(event);
-
-		if (!this.#connection) {
-			this.#connection = this.#init();
+	async #init() {
+		if (!this.#options.publications) {
+			throw new Error("Missing publication names");
 		}
 
-		const subscriber = { fn, onsubscribe, onerror },
-			fns = this.#subscribers.get(event) ?? new Set<Subscriber>();
-		fns.add(subscriber);
-		this.#subscribers.set(event, fns);
+		await this.sql
+			.unsafe(
+				`CREATE_REPLICATION_SLOT ${this.#slot}${this.#persistent ? "" : " TEMPORARY"} LOGICAL pgoutput NOEXPORT_SNAPSHOT`,
+			)
+			.then(
+				() => {
+					log_at(
+						log.subscribe,
+						this.#persistent ? "info" : "debug",
+						this.#persistent
+							? "created replication slot {slot} on {target}"
+							: "created temporary replication slot {slot} on {target}",
+						{ slot: this.#slot, target: this.#where },
+					);
+				},
+				(error: Failure) => {
+					if (!this.#persistent || error.code !== "42710") {
+						throw error;
+					}
+					log.subscribe.debug("using existing replication slot {slot} on {target}", {
+						slot: this.#slot,
+						target: this.#where,
+					});
+				},
+			);
 
-		const unsubscribe = () => {
-			fns.delete(subscriber);
-			if (fns.size === 0) {
-				this.#subscribers.delete(event);
-			}
-		};
-
-		return this.#connection.then(
-			() => {
-				onsubscribe();
-				return { unsubscribe, state: this.#state, sql: this.sql };
-			},
-			(error: Error) => {
-				unsubscribe();
-				this.#connection = null;
-				throw error;
+		const query = this.sql.unsafe(
+			`START_REPLICATION SLOT ${this.#slot} LOGICAL 0/0 (proto_version '1', publication_names '${this.#options.publications}')`,
+		);
+		query.catch(noop);
+		const stream = await query.writable();
+		this.#current = new Stream(stream, this.#owner);
+		this.#state.pid = query.state && query.state.pid;
+		this.#state.secret = query.state && query.state.secret;
+		log.subscribe.info(
+			"replication stream started from slot {slot} on {target} for publications {publications} (backend pid {pid})",
+			{
+				slot: this.#slot,
+				target: this.#where,
+				publications: this.#options.publications,
+				pid: this.#state.pid,
 			},
 		);
+		return this.#current;
 	}
 
 	#restart() {
@@ -248,55 +262,41 @@ export default class Subscribe {
 		this.#connection.catch(noop);
 	}
 
-	async #init() {
-		if (!this.#options.publications) {
-			throw new Error("Missing publication names");
+	async subscribe(
+		event: string,
+		fn: Subscriber["fn"],
+		onsubscribe: () => void = noop,
+		onerror?: Subscriber["onerror"],
+	) {
+		event = parse_event(event);
+
+		if (!this.#connection) {
+			this.#connection = this.#init();
 		}
 
-		await this.sql
-			.unsafe(
-				`CREATE_REPLICATION_SLOT ${this.#slot}${this.#persistent ? "" : " TEMPORARY"} LOGICAL pgoutput NOEXPORT_SNAPSHOT`,
-			)
-			.then(
-				() => {
-					log_at(
-						log.subscribe,
-						this.#persistent ? "info" : "debug",
-						this.#persistent
-							? "created replication slot {slot} on {target}"
-							: "created temporary replication slot {slot} on {target}",
-						{ slot: this.#slot, target: this.#where },
-					);
-				},
-				(error: Failure) => {
-					if (!this.#persistent || error.code !== "42710") {
-						throw error;
-					}
-					log.subscribe.debug("using existing replication slot {slot} on {target}", {
-						slot: this.#slot,
-						target: this.#where,
-					});
-				},
-			);
+		const subscriber = { fn, onsubscribe, onerror },
+			fns = this.#subscribers.get(event) ?? new Set<Subscriber>();
+		fns.add(subscriber);
+		this.#subscribers.set(event, fns);
 
-		const query = this.sql.unsafe(
-			`START_REPLICATION SLOT ${this.#slot} LOGICAL 0/0 (proto_version '1', publication_names '${this.#options.publications}')`,
-		);
-		query.catch(noop);
-		const stream = await query.writable();
-		this.#current = new Stream(stream, this.#owner);
-		this.#state.pid = query.state && query.state.pid;
-		this.#state.secret = query.state && query.state.secret;
-		log.subscribe.info(
-			"replication stream started from slot {slot} on {target} for publications {publications} (backend pid {pid})",
-			{
-				slot: this.#slot,
-				target: this.#where,
-				publications: this.#options.publications,
-				pid: this.#state.pid,
+		const unsubscribe = () => {
+			fns.delete(subscriber);
+			if (fns.size === 0) {
+				this.#subscribers.delete(event);
+			}
+		};
+
+		return this.#connection.then(
+			() => {
+				onsubscribe();
+				return { unsubscribe, state: this.#state, sql: this.sql };
+			},
+			(error: Error) => {
+				unsubscribe();
+				this.#connection = null;
+				throw error;
 			},
 		);
-		return this.#current;
 	}
 }
 
