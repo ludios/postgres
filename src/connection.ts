@@ -345,9 +345,9 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		// How many local exchanges wait for settle_soon() to settle them; they count as in flight.
 		settling = 0,
 		fence: Exchange | null = null,
-		// The exchange whose messages write() is making, which runs user code (a debug callback, a
-		// custom type's serializer) that may cancel a query; null otherwise. See nothing_behind() and
-		// release().
+		// The exchange whose messages write() is making, or the head of `sent` whose Bind and Execute
+		// described() is making; both run user code (a debug callback, a custom type's serializer)
+		// that may cancel a query. Null otherwise. See nothing_behind() and release().
 		writing: Exchange | null = null,
 		// Whether that user code canceled the query of `writing`, whose messages are then dropped
 		withdrawn = false,
@@ -387,7 +387,9 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return status;
 		},
 		get inflight() {
-			return sent.length + pending.length + settling + (writing === null ? 0 : 1);
+			// The exchange that write() is making is in neither `sent` nor `pending` yet
+			const made = writing === null || sent[0] === writing ? 0 : 1;
+			return sent.length + pending.length + settling + made;
 		},
 		/**
 		 * Whether an exchange that must run alone, such as a cursor or a stream, is in flight, or
@@ -579,15 +581,15 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return;
 		}
 		// That user code canceled the query of `x`, which fails as canceled (also if the code then
-		// threw), as one canceled while it waits in `pending` does: nothing of it was sent
+		// threw). Nothing of it was sent, so its lease's transaction goes on, as it does for a query
+		// canceled while it waits in `pending`.
 		if (cancelled) {
-			out.truncate(mark);
-			settle_error(x, Errors.canceled());
-			return;
+			x.own = Errors.canceled();
+			result = skip;
 		}
 		if (result === skip) {
 			out.truncate(mark);
-			const refusal = skipped(x);
+			const refusal = skipped(x, !cancelled);
 			if (refusal === null) {
 				return;
 			}
@@ -655,13 +657,15 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 
 	/**
 	 * Takes over for exchange `x`, which wrote nothing, or whose messages were dropped because
-	 * writing them threw (which `x.own` then holds).
+	 * writing them threw, or because its query was canceled meanwhile (`x.own` then holds the error).
+	 * @param refuse - whether a query with a lease and an error of its own fails the lease's
+	 *   transaction too
 	 * @returns null, once `x` has been dealt with: a local exchange settles with `x.own` (if any)
-	 *   without an answer of the server, once nothing is in flight ahead of it. Or, for a query with
-	 *   a lease and an error of its own, a simple exchange of a query that the server refuses, to be
-	 *   written in `x`'s place, so that the lease's transaction fails too.
+	 *   without an answer of the server, once nothing is in flight ahead of it. Or, if `refuse`, for a
+	 *   query with a lease and an error of its own, a simple exchange of a query that the server
+	 *   refuses, to be written in `x`'s place, so that the lease's transaction fails too.
 	 */
-	function skipped(x: Exchange): SimpleExchange | null {
+	function skipped(x: Exchange, refuse = true): SimpleExchange | null {
 		if (x.kind === "describe") {
 			// Nothing was written, so the connection goes on; the describe fails with what writing threw
 			x.reject(x.own || new Error("Bug: a describe wrote nothing"));
@@ -672,7 +676,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			abandon(x.own || new Error("Bug: an exchange of the connection's own wrote nothing"));
 			return null;
 		}
-		if (!x.own || x.kind === "step" || !connection.lease) {
+		if (!x.own || x.kind === "step" || !connection.lease || !refuse) {
 			const settling_locally =
 				x.kind === "local"
 					? x
@@ -1021,16 +1025,19 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		} finally {
 			writing = null;
 		}
-		if (withdrawn) {
-			withdrawn = false;
+		const cancelled = withdrawn;
+		withdrawn = false;
+		if (cancelled) {
 			failure = Errors.canceled();
 		}
-		// Whatever was written of the Bind, Execute and Sync is dropped, so that the query doesn't run
+		// Whatever was written of the Bind, Execute and Sync is dropped, so that the query doesn't
+		// run. A query that the code canceled ends with a Sync, so that its lease's transaction goes
+		// on, as in write()
 		if (failure !== null) {
 			out.truncate(mark);
 			x.synced = false;
 			x.own = failure;
-			sync(x, !!connection.lease);
+			sync(x, !!connection.lease && !cancelled);
 		}
 	}
 

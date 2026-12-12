@@ -405,6 +405,7 @@ test("A debug callback that releases a reserved connection doesn't swap the answ
 /**
  * Makes a pool of one connection whose debug callback cancels the query whose text includes `mark`,
  * as the query is written, and then runs `f` on the pool.
+ * @param mark - text of the query that the debug callback cancels
  * @param f - makes the query, and gives `cancel_self()` a function that cancels it
  * @param throws - whether the debug callback then throws
  * @returns what `f` returns
@@ -481,6 +482,39 @@ test("A query canceled by its own debug callback on a reserved connection keeps 
 			[{ x }] = await reserved`select 2 as x`;
 		await reserved`rollback`;
 		return [code, x];
+	});
+	expect(outcome).toEqual(["57014", 2]);
+});
+
+test("A query with a parameter canceled by its own debug callback, once described, keeps its transaction", async () => {
+	const outcome = await canceling_itself("kept_inferred", async (sql, cancel_self) => {
+		await using reserved = await sql.reserve();
+		await reserved`begin`;
+		// The server infers the parameter's type, so the debug callback runs once it has described it
+		const query = reserved`select ${1}::int as kept_inferred`.execute();
+		cancel_self(() => query.cancel());
+		const code = await query.catch((e) => e.code),
+			[{ x }] = await reserved`select 2 as x`;
+		await reserved`rollback`;
+		return [code, x];
+	});
+	expect(outcome).toEqual(["57014", 2]);
+});
+
+test("A reserved connection that a debug callback releases as it cancels its query goes back to the pool", async () => {
+	const outcome = await canceling_itself("given_back", async (sql, cancel_self) => {
+		const reserved = await sql.reserve(),
+			query = reserved`select 1 as given_back`.execute();
+		cancel_self(() => {
+			void query.cancel();
+			reserved.release();
+		});
+		const code = await query.catch((e) => e.code),
+			after = await Promise.race([
+				sql`select 2 as x`.then((x) => x[0].x),
+				delay(3000).then(() => "pending"),
+			]);
+		return [code, after];
 	});
 	expect(outcome).toEqual(["57014", 2]);
 });
