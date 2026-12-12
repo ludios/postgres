@@ -1049,7 +1049,6 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 */
 	function bind_described(x: QueryExchange) {
 		const { built } = x.query.wire,
-			name = x.statement.name,
 			params = x.params || [],
 			columns = x.columns || [];
 
@@ -1072,7 +1071,10 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		if (entry) {
 			learned(entry, x.statement, params, columns);
 		}
-		run(x, name, serialize(params, built, entry || {}));
+		// The statement that `x` parsed: its entry's, or else the unnamed one. `x.statement.name` may
+		// be another name by now, because a connection that the server refuses the name on renames
+		// the statement for the whole pool (see failed()).
+		run(x, entry ? entry.name : "", serialize(params, built, entry || {}));
 	}
 
 	/**

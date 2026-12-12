@@ -618,3 +618,23 @@ test("A prepared query whose execution raises 26000 runs once (#1377)", async ()
 	const [{ x }] = await sql`select last_value::int as x from calls`;
 	expect([error.code, x]).toEqual(["26000", 1]);
 });
+
+test("A query that waits for its statement's description binds the statement that it parsed, though another connection renamed the statement meanwhile", async () => {
+	await using sql = postgres({ ...options, max: 3, prepare: true });
+	using one = await sql.reserve();
+	using two = await sql.reserve();
+	using three = await sql.reserve();
+	const query = (sql: ISql, value: number) => sql`select ${value}::int as x`,
+		{ name } = (await query(three, 0)).statement;
+	// `two` refuses the name, so its query renames the statement to `name + "_"` for the whole pool
+	await two.unsafe('prepare "' + name + '" as select 0');
+	// The statement that `one` would run if it bound the new name
+	await one.unsafe('prepare "' + name + '_" as select $1::int + 888 as x');
+	// `one` answers its Describe only after the sleep, which is after `two` has renamed the statement
+	const sleep = one.unsafe("select pg_sleep(0.2)").execute(),
+		waiting = query(one, 111).execute(),
+		[{ x: renamed }] = await query(two, 222),
+		[{ x }] = await waiting;
+	await sleep;
+	expect([renamed, x]).toEqual([222, 111]);
+});
