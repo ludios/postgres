@@ -260,7 +260,7 @@ function attempt(options: Options, host: string | null, port: number, signal: Si
 			return new Promise<Ready>((succeed, refuse) => {
 				const stored = () =>
 						pgpass(options, options.path ? "localhost" : host, port, database, user) || "",
-					auth = Auth({
+					auth = new Auth({
 						user,
 						pass: options.pass || stored,
 						binding: options.channel_binding,
@@ -331,7 +331,9 @@ function attempt(options: Options, host: string | null, port: number, signal: Si
 							{ target: where },
 						);
 					}
-					authing = authing.then(() => auth(x)).then((reply) => reply && socket.write(reply));
+					authing = authing
+						.then(() => auth.respond(x))
+						.then((reply) => reply && socket.write(reply));
 					authing.catch(refuse);
 				}
 
@@ -517,70 +519,97 @@ function cancel(options: Options, host: string | null, port: number, { pid, secr
 /** The salted passwords of SCRAM, by the hash of the password, the salt and the iterations */
 const salted = new Map<string, Buffer>();
 
-function Auth({
-	user,
-	pass,
-	binding,
-	socket,
-}: {
-	user: string;
-	pass: Options["pass"];
-	binding: Options["channel_binding"];
-	socket: Connected;
-}) {
+/**
+ * The client's side of one connection's authentication: answers each authentication message of the
+ * server, and knows whether the server has accepted the client
+ */
+class Auth {
+	readonly #user: string;
+	readonly #pass: Options["pass"];
+	readonly #binding: Options["channel_binding"];
+	readonly #socket: Connected;
 	// The client nonce of SCRAM, made now, as one authentication needs at most one
-	const nonce = crypto.randomBytes(18).toString("base64");
-	let signature: string | undefined,
-		verified = true,
-		bound: Buffer | false = false,
-		header = "n,,";
-
-	respond.authenticated = false;
+	readonly #nonce = crypto.randomBytes(18).toString("base64");
+	#signature: string | undefined;
+	#verified = true;
+	#bound: Buffer | false = false;
+	#header = "n,,";
+	/** Whether the server has accepted the authentication, and the client has accepted the server's */
+	authenticated = false;
 	/**
 	 * The method that the server asked for: "cleartext", "md5", "scram-sha-256" or
 	 * "scram-sha-256-plus"; or "not asked", while the server has asked for none (as with trust,
 	 * peer and certificate authentication)
 	 */
-	respond.method = "not asked";
-	return respond;
+	method = "not asked";
 
-	async function respond(x: Buffer) {
+	constructor({
+		user,
+		pass,
+		binding,
+		socket,
+	}: {
+		user: string;
+		pass: Options["pass"];
+		binding: Options["channel_binding"];
+		socket: Connected;
+	}) {
+		this.#user = user;
+		this.#pass = pass;
+		this.#binding = binding;
+		this.#socket = socket;
+	}
+
+	/**
+	 * @param x - an authentication message of the server
+	 * @returns the message that answers it; null if it needs no answer
+	 */
+	async respond(x: Buffer) {
 		const type = x.readInt32BE(5);
-		if ((type === 3 || type === 5) && binding === "require") {
+		if ((type === 3 || type === 5) && this.#binding === "require") {
 			throw unbound(
 				"the server asked for " + (type === 3 ? "a cleartext" : "an MD5") + " password",
 			);
 		}
 
 		if (type === 3) {
-			respond.method = "cleartext";
-			return p.Password(await password());
+			this.method = "cleartext";
+			return p.Password(await this.#password());
 		}
 		if (type === 5) {
-			respond.method = "md5";
+			this.method = "md5";
 			return p.Password(
 				"md5" +
-					md5(Buffer.concat([Buffer.from(md5((await password()) + user)), x.subarray(9, 13)])),
+					md5(
+						Buffer.concat([
+							Buffer.from(md5((await this.#password()) + this.#user)),
+							x.subarray(9, 13),
+						]),
+					),
 			);
 		}
 		return type === 0
-			? ok()
+			? this.#ok()
 			: type === 10
-				? start(x)
+				? this.#start(x)
 				: type === 11
-					? proceed(x, await password())
+					? this.#proceed(x, await this.#password())
 					: type === 12
-						? finish(x)
+						? this.#finish(x)
 						: unsupported(type);
 	}
 
-	function start(x: Buffer) {
+	#start(x: Buffer) {
 		const offered = x.toString("utf8", 9).split("\0"),
-			certificate = binding !== "disable" && socket && socket.certificate && socket.certificate(),
+			certificate =
+				this.#binding !== "disable" &&
+				this.#socket &&
+				this.#socket.certificate &&
+				this.#socket.certificate(),
 			hash = certificate && endpoint(certificate),
 			plus = !!hash && offered.includes("SCRAM-SHA-256-PLUS");
 
-		if (binding === "require" && !plus) {
+		if (this.#binding === "require" && !plus) {
 			throw unbound(
 				offered.includes("SCRAM-SHA-256-PLUS")
 					? "the server certificate could not be hashed for it"
@@ -595,14 +624,17 @@ function Auth({
 			);
 		}
 
-		header = plus ? "p=tls-server-end-point,," : hash ? "y,," : "n,,";
-		bound = plus ? hash : false;
-		verified = false;
-		respond.method = plus ? "scram-sha-256-plus" : "scram-sha-256";
-		return p.SASL(plus ? "SCRAM-SHA-256-PLUS" : "SCRAM-SHA-256", header + "n=*,r=" + nonce);
+		this.#header = plus ? "p=tls-server-end-point,," : hash ? "y,," : "n,,";
+		this.#bound = plus ? hash : false;
+		this.#verified = false;
+		this.method = plus ? "scram-sha-256-plus" : "scram-sha-256";
+		return p.SASL(
+			plus ? "SCRAM-SHA-256-PLUS" : "SCRAM-SHA-256",
+			this.#header + "n=*,r=" + this.#nonce,
+		);
 	}
 
-	function proceed(x: Buffer, password_text: string) {
+	#proceed(x: Buffer, password_text: string) {
 		const res = x
 				.toString("utf8", 9)
 				.split(",")
@@ -612,7 +644,7 @@ function Auth({
 				}, {}),
 			key = sha256(password_text + "\0" + res.s + "\0" + res.i).toString("base64");
 
-		if (!res.r.startsWith(nonce)) {
+		if (!res.r.startsWith(this.#nonce)) {
 			throw Errors.generic(
 				"SASL_NONCE_MISMATCH",
 				"The server nonce does not start with the client nonce",
@@ -639,11 +671,13 @@ function Auth({
 
 		const client_key = hmac(salted_password, "Client Key"),
 			channel = (
-				bound ? Buffer.concat([Buffer.from(header), bound]) : Buffer.from(header)
+				this.#bound
+					? Buffer.concat([Buffer.from(this.#header), this.#bound])
+					: Buffer.from(this.#header)
 			).toString("base64"),
 			auth =
 				"n=*,r=" +
-				nonce +
+				this.#nonce +
 				",r=" +
 				res.r +
 				",s=" +
@@ -655,7 +689,7 @@ function Auth({
 				",r=" +
 				res.r;
 
-		signature = hmac(hmac(salted_password, "Server Key"), auth).toString("base64");
+		this.#signature = hmac(hmac(salted_password, "Server Key"), auth).toString("base64");
 		return p.SASLResponse(
 			"c=" +
 				channel +
@@ -666,35 +700,37 @@ function Auth({
 		);
 	}
 
-	function finish(x: Buffer): null {
-		if (!signature || x.toString("utf8", 9).split("\0", 1)[0].slice(2) !== signature) {
+	#finish(x: Buffer): null {
+		if (!this.#signature || x.toString("utf8", 9).split("\0", 1)[0].slice(2) !== this.#signature) {
 			throw Errors.generic(
 				"SASL_SIGNATURE_MISMATCH",
 				"The server did not return the correct signature",
 			);
 		}
 
-		verified = true;
+		this.#verified = true;
 		return null;
 	}
 
-	function ok(): null {
-		if (!verified) {
+	#ok(): null {
+		if (!this.#verified) {
 			throw Errors.generic(
 				"SASL_SIGNATURE_MISMATCH",
 				"The server ended SCRAM authentication without proving it knows the password",
 			);
 		}
 
-		if (binding === "require" && !bound) {
+		if (this.#binding === "require" && !this.#bound) {
 			throw unbound("the server authenticated without it");
 		}
 
-		respond.authenticated = true;
+		this.authenticated = true;
 		return null;
 	}
 
-	function password() {
+	#password() {
+		// A local, so that the application's function is not called with this object as its `this`
+		const pass = this.#pass;
 		return Promise.resolve(typeof pass === "function" ? pass() : pass);
 	}
 }
