@@ -2,6 +2,32 @@ import { expect, test } from "vitest";
 import type { Sql, ISql, Row } from "../types/index.js";
 import { postgres, sql, options, delay, defer } from "./setup.ts";
 
+/** @returns "ok" once `x` fulfills, or the `code` of the error that it rejects with */
+function code(x: PromiseLike<unknown>) {
+	return Promise.resolve(
+		x.then(
+			() => "ok",
+			(e) => e.code as string,
+		),
+	);
+}
+
+/**
+ * Sends `queries` behind a query that leaves a transaction open, so that each of them is rejected
+ * with UNSAFE_TRANSACTION, whatever the server answers it with. A line comment hides the
+ * transaction's start from the pool (opens() in src/pool.ts), which would otherwise run that query
+ * alone.
+ * @param sql - a pool with exactly one connection that isn't reserved, which then gets them all
+ * @param queries - each makes one query of `sql`
+ * @returns what code() gives for the query that starts the transaction, then for each of `queries`
+ */
+function behind_open_transaction(sql: Sql, ...queries: (() => PromiseLike<unknown>)[]) {
+	return Promise.all([
+		code(sql.unsafe("start -- hidden\ntransaction")),
+		...queries.map((query) => code(query())),
+	]);
+}
+
 test("unsafe describe", async () => {
 	const q = "insert into test values (1)";
 	await sql`create table test(a int unique)`;
@@ -493,11 +519,6 @@ test("The same query in schemas of different shape gets the rows of its own sche
 test("A late 26000 does not make the connection forget a statement prepared again behind it", async () => {
 	await using sql = postgres({ ...options, max: 1 });
 	const query = () => sql`select ${1}::int as x`;
-	const code = (x: Promise<unknown>) =>
-		x.then(
-			() => "ok",
-			(e) => e.code,
-		);
 	await query();
 	const deallocated = sql.unsafe("deallocate all").execute();
 	let third!: Promise<string>;
@@ -681,18 +702,9 @@ test("A statement whose Parse failed behind a query that left a transaction open
 	await using sql = postgres({ ...options, max: 2, prepare: true });
 	// Holds one of the two connections, so that every query below runs on the other
 	using _held = await sql.reserve();
-	const query = () => sql`select ${1}::int as x from test`,
-		code = (x: PromiseLike<unknown>) =>
-			x.then(
-				() => "ok",
-				(e) => e.code,
-			);
-	// The line comment hides the transaction's start from the pool, which would otherwise run that
-	// query alone. The query behind it fails in its Parse, because the table doesn't exist yet.
-	const before = await Promise.all([
-		code(sql.unsafe("start -- hidden\ntransaction")),
-		code(query()),
-	]);
+	const query = () => sql`select ${1}::int as x from test`;
+	// The query fails in its Parse, because the table doesn't exist yet
+	const before = await behind_open_transaction(sql, query);
 	await sql`create table test (a int)`;
 	expect([before, await code(query())]).toEqual([
 		["UNSAFE_TRANSACTION", "UNSAFE_TRANSACTION"],
@@ -704,20 +716,11 @@ test("A statement that the server lost is prepared again when used, though the q
 	await using sql = postgres({ ...options, max: 2, prepare: true });
 	// Holds one of the two connections, so that every query below runs on the other
 	using _held = await sql.reserve();
-	const query = (sql: ISql) => sql`select ${1}::int as x`,
-		code = (x: PromiseLike<unknown>) =>
-			x.then(
-				() => "ok",
-				(e) => e.code,
-			);
+	const query = (sql: ISql) => sql`select ${1}::int as x`;
 	await query(sql);
 	await sql.unsafe("deallocate all");
-	// The line comment hides the transaction's start from the pool, which would otherwise run that
-	// query alone. The server answers the query behind it with 26000.
-	const before = await Promise.all([
-		code(sql.unsafe("start -- hidden\ntransaction")),
-		code(query(sql)),
-	]);
+	// The server answers the query with 26000
+	const before = await behind_open_transaction(sql, () => query(sql));
 	// A query in a transaction isn't run again after a 26000, so it must find the statement
 	expect([before, await code(sql.begin((sql) => query(sql)))]).toEqual([
 		["UNSAFE_TRANSACTION", "UNSAFE_TRANSACTION"],
@@ -764,19 +767,10 @@ test("A statement whose name the server refused is renamed, though its query was
 	// Holds one of the two connections, so that every query of `sql` below runs on the other
 	using held = await sql.reserve();
 	const query = (sql: ISql) => sql`select ${1}::int as x`,
-		code = (x: PromiseLike<unknown>) =>
-			x.then(
-				() => "ok",
-				(e) => e.code,
-			),
 		{ name } = (await query(held)).statement;
 	await sql.unsafe('prepare "' + name + '" as select 0');
-	// The line comment hides the transaction's start from the pool, which would otherwise run that
-	// query alone. The server answers the Parse of the query behind it with 42P05.
-	const before = await Promise.all([
-		code(sql.unsafe("start -- hidden\ntransaction")),
-		code(query(sql)),
-	]);
+	// The server answers the Parse of the query with 42P05
+	const before = await behind_open_transaction(sql, () => query(sql));
 	// A query in a transaction isn't run again after a 42P05, so it must parse another name
 	expect([before, await code(sql.begin((sql) => query(sql)))]).toEqual([
 		["UNSAFE_TRANSACTION", "UNSAFE_TRANSACTION"],
@@ -788,21 +782,12 @@ test("A statement whose result type changed is prepared again when used, though 
 	await using sql = postgres({ ...options, max: 2, prepare: true });
 	// Holds one of the two connections, so that every query below runs on the other
 	using _held = await sql.reserve();
-	const query = (sql: ISql) => sql`select a from test`,
-		code = (x: PromiseLike<unknown>) =>
-			x.then(
-				() => "ok",
-				(e) => e.code,
-			);
+	const query = (sql: ISql) => sql`select a from test`;
 	await sql`create table test (a int)`;
 	await query(sql);
 	await sql`alter table test alter column a type text`;
-	// The line comment hides the transaction's start from the pool, which would otherwise run that
-	// query alone. The server answers the Bind of the query behind it with 0A000.
-	const before = await Promise.all([
-		code(sql.unsafe("start -- hidden\ntransaction")),
-		code(query(sql)),
-	]);
+	// The server answers the Bind of the query with 0A000
+	const before = await behind_open_transaction(sql, () => query(sql));
 	// A query in a transaction isn't run again after an 0A000, so it must not bind the old statement
 	expect([before, await code(sql.begin((sql) => query(sql)))]).toEqual([
 		["UNSAFE_TRANSACTION", "UNSAFE_TRANSACTION"],
@@ -830,4 +815,26 @@ test("A statement whose first query was refused, because a serializer threw, is 
 	await query(1);
 	const after = await prepared();
 	expect([error.message, before.length, after]).toEqual(["unserializable", 1, before]);
+});
+
+test("A query that was rejected because a transaction was left open is not run again, though the server refused its statement's name outside the transaction", async () => {
+	await using sql = postgres({ ...options, max: 2, prepare: true });
+	// Holds one of the two connections, so that every query of `sql` below runs on the other
+	using held = await sql.reserve();
+	await sql`create table test (a int)`;
+	const insert = (sql: ISql) => sql`insert into test values (${1})`,
+		{ name } = (await insert(held)).statement;
+	await sql.unsafe('prepare "' + name + '" as select 0');
+	// The COMMIT ends the transaction, so the server answers the Parse of the insert with 42P05 on
+	// an idle connection, where a query that was not rejected would be run again
+	const before = await behind_open_transaction(
+			sql,
+			() => sql.unsafe("commit"),
+			() => insert(sql),
+		),
+		[{ n }] = await sql`select count(*)::int as n from test`;
+	expect([before, n]).toEqual([
+		["UNSAFE_TRANSACTION", "UNSAFE_TRANSACTION", "UNSAFE_TRANSACTION"],
+		1,
+	]);
 });

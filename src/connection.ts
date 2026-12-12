@@ -2101,10 +2101,12 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	}
 
 	/**
-	 * Makes the cache, and the pool's name for the statement, fit `error`, the server's answer to
-	 * query exchange `x`; and runs `x` again if the error may come from the cached statement, and
-	 * not from the query, and `x` can be run again (see retryable()).
-	 * @returns whether `x` runs again; if it doesn't, the caller rejects its query
+	 * Makes the cache, and the pool's name for the statement, fit the error of query exchange `x`;
+	 * and queues a new exchange for the query of `x` if the error may come from the cached
+	 * statement, and not from the query, and `x` can be run again (see retryable()).
+	 * @param error - `x.error`: what the server answered `x` with, or what the client threw as it
+	 *   read the answer (a `transform.column.from`, say), which is treated like the server's
+	 * @returns whether a new exchange was queued; if not, the caller rejects the query
 	 */
 	function recover(x: QueryExchange, error: Failure) {
 		const { entry } = x;
@@ -2197,9 +2199,11 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	}
 
 	/**
-	 * @returns whether query exchange `x`, which the server has answered with an error, can be run
-	 *   again: nothing of it has reached its caller, it doesn't have an error of its own, and a new
-	 *   exchange would run where `x` ran, in the order that its caller expects
+	 * @returns whether query exchange `x`, which failed before the server ran its statement, can be
+	 *   run again. It is the first run, and doesn't have an error of its own, a cancel, a cursor or
+	 *   a stream. The connection is idle outside a transaction, on the lease that `x` had, and
+	 *   isn't closing. And nothing else is in flight on it, unless `x` is a query of the pool (not
+	 *   of a lease) and the pool may have more than one connection.
 	 */
 	function retryable(x: QueryExchange) {
 		return (
