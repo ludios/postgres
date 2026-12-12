@@ -29,7 +29,7 @@ type Body = (sql: any) => unknown;
  * A channel that the pool listens on: its `listeners`; its `state`, the connection's `{ pid, secret }`,
  * which is one object for the channel's lifetime, so that a listener sees reconnects in it; `result`,
  * the promise of the latest LISTEN, and `query`, that LISTEN; `listening`, whether it succeeded, and onclose() has not
- * seen the listener connection close since; `retries`, how many of the LISTENs that relisten() sent
+ * seen the listener connection close since; `retries`, how many of the LISTENs that #relisten() sent
  * have failed in a row; and `timer`, the timer of the next retry of a failed LISTEN, if one is pending.
  */
 type Channel = {
@@ -98,7 +98,7 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 		subscribe = options.no_subscribe
 			? null
 			: Subscribe(Postgres, { ...options, shared_types: types }),
-		listener = Listen(options);
+		listener = new Listen(options);
 
 	if (types.named && !options.fetch_types) {
 		throw Errors.generic(
@@ -127,7 +127,8 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 		PostgresError,
 		options,
 		reserve,
-		listen: listener.listen,
+		listen: (name: string, fn: Listener["fn"], onlisten?: Listener["onlisten"]) =>
+			listener.listen(name, fn, onlisten),
 		begin,
 		close,
 		end,
@@ -552,42 +553,49 @@ function identifier(x: string) {
 	return '"' + x.replace(/"/g, '""') + '"';
 }
 
-function Listen(options: Options) {
-	const { setTimeout, clearTimeout, now } = options.timers,
-		// Channel name → channel
-		channel_by_name = new Map<string, Channel>(),
-		// The pool's target, as the log lines name it
-		where = target(options);
+/** A pool's LISTENs: its channels and their listeners, and the connection that listens */
+class Listen {
+	readonly #options: Options;
+	readonly #timers: Timers;
+	// Channel name → channel
+	readonly #channel_by_name = new Map<string, Channel>();
+	// The pool's target, as the log lines name it
+	readonly #where: string;
 	// The listener connection: a pool of one connection, opened when a channel is listened on
-	let sql: postgres.Sql | null = null,
-		// The promise that end() returns (null until end() is called)
-		closing: Promise<unknown> | null = null,
-		// The channels whose LISTEN is sent again since the listener connection closed (at
-		// `since`), so that one line can say when all of them listen again; null outside that
-		relistening: { channels: Set<Channel>; since: number } | null = null;
+	#sql: postgres.Sql | null = null;
+	// The promise that end() returns (null until end() is called)
+	#closing: Promise<unknown> | null = null;
+	// The channels whose LISTEN is sent again since the listener connection closed (at
+	// `since`), so that one line can say when all of them listen again; null outside that
+	#relistening: { channels: Set<Channel>; since: number } | null = null;
 
-	return {
-		listen,
-		end() {
-			channel_by_name.forEach((channel) => {
-				if (channel.timer !== null) {
-					clearTimeout(channel.timer);
-				}
-			});
-			if (!closing) {
-				closing = sql ? sql.end({ timeout: 0 }) : Promise.resolve();
+	/** @param options - the pool's options, which the listener connection gets too */
+	constructor(options: Options) {
+		this.#options = options;
+		this.#timers = options.timers;
+		this.#where = target(options);
+	}
+
+	/** Ends the listener connection, if there is one. @returns a promise of its end */
+	end() {
+		this.#channel_by_name.forEach((channel) => {
+			if (channel.timer !== null) {
+				this.#timers.clearTimeout(channel.timer);
 			}
-			return closing;
-		},
-	};
+		});
+		if (!this.#closing) {
+			this.#closing = this.#sql ? this.#sql.end({ timeout: 0 }) : Promise.resolve();
+		}
+		return this.#closing;
+	}
 
 	/** @returns the listener connection, opened if there is none */
-	function connection(): postgres.Sql {
-		if (sql) {
-			return sql;
+	#connection(): postgres.Sql {
+		if (this.#sql) {
+			return this.#sql;
 		}
 		const pool = Postgres({
-			...options,
+			...this.#options,
 			max: 1,
 			idle_timeout: null,
 			max_lifetime: null,
@@ -597,44 +605,44 @@ function Listen(options: Options) {
 			fetch_types: false,
 			no_subscribe: true,
 			role: "LISTEN",
-			onclose(id: number) {
-				// Not after end(), and not for a connection that retire() ended, which may close
+			onclose: (id: number) => {
+				// Not after end(), and not for a connection that #retire() ended, which may close
 				// after a LISTEN on its replacement succeeded
-				if (closing || sql !== pool) {
+				if (this.#closing || this.#sql !== pool) {
 					return;
 				}
 
 				// Only a channel that was listening on the closed connection needs a new LISTEN. A
 				// channel whose LISTEN is in flight sees it fail, which rejects the listen() calls
-				// that await it, and makes relisten() retry if the LISTEN was its own. A channel
+				// that await it, and makes #relisten() retry if the LISTEN was its own. A channel
 				// that waits to retry is on its way already. A second chain of retries would send a
 				// second LISTEN, call each onlisten twice, and leave a timer that end() cannot clear.
-				const lost = [...channel_by_name].filter(([, channel]) => channel.listening);
+				const lost = [...this.#channel_by_name].filter(([, channel]) => channel.listening);
 				if (lost.length) {
 					log.listen.warn(
 						"LISTEN connection {id} to {target} closed; sending LISTEN again for {n} channels; notifications sent until the new LISTENs succeed are lost",
-						{ id, target: where, n: lost.length },
+						{ id, target: this.#where, n: lost.length },
 					);
 					// A close while channels of an earlier close still retry adds to that set, so
 					// that the line about all of them comes once the last of them listens again
-					if (relistening === null) {
-						relistening = { channels: new Set(), since: now() };
+					if (this.#relistening === null) {
+						this.#relistening = { channels: new Set(), since: this.#timers.now() };
 					}
 					for (const [, channel] of lost) {
-						relistening.channels.add(channel);
+						this.#relistening.channels.add(channel);
 					}
 				}
-				lost.forEach(([name, channel]) => relisten(channel, name));
+				lost.forEach(([name, channel]) => this.#relisten(channel, name));
 			},
-			onnotify(channel: string, payload: string) {
-				const listening = channel_by_name.get(channel);
+			onnotify: (channel: string, payload: string) => {
+				const listening = this.#channel_by_name.get(channel);
 				if (listening) {
 					// One listener's error must not stop the calls of the others
 					[...listening.listeners].forEach((l) =>
 						guarded(
 							log.listen,
 							"listener of channel {channel} at {target} threw",
-							{ channel, target: where },
+							{ channel, target: this.#where },
 							l.fn,
 							payload,
 						),
@@ -642,7 +650,7 @@ function Listen(options: Options) {
 				}
 			},
 		});
-		sql = pool;
+		this.#sql = pool;
 		return pool;
 	}
 
@@ -652,8 +660,8 @@ function Listen(options: Options) {
 	 * @param name - the channel's name
 	 * @returns the LISTEN's result, once `channel` has recorded the success (also `channel.result`)
 	 */
-	function send_listen(channel: Channel, name: string) {
-		const x = connection(),
+	#send_listen(channel: Channel, name: string) {
+		const x = this.#connection(),
 			query = x`listen ${x.unsafe(identifier(name))}`;
 		channel.listening = false;
 		channel.query = query;
@@ -672,28 +680,28 @@ function Listen(options: Options) {
 	 * @param channel - the channel
 	 * @param name - the channel's name
 	 */
-	function relisten(channel: Channel, name: string) {
+	#relisten(channel: Channel, name: string) {
 		// A listener that joins while this LISTEN is in flight gets its onlisten call from listen()
 		const listeners = [...channel.listeners];
 		channel.timer = null;
-		send_listen(channel, name).then(
+		this.#send_listen(channel, name).then(
 			() => {
 				channel.retries = 0;
-				if (closing) {
+				if (this.#closing) {
 					return;
 				}
-				if (!channel_by_name.has(name)) {
-					// Its last listener left while this LISTEN was in flight, and retire() sent no
+				if (!this.#channel_by_name.has(name)) {
+					// Its last listener left while this LISTEN was in flight, and #retire() sent no
 					// UNLISTEN, which would have waited for it. A new channel of the same name would
 					// want this LISTEN.
-					void unlisten_quietly(name);
+					void this.#unlisten_quietly(name);
 					return;
 				}
 				log.listen.debug("listening on channel {channel} at {target} again", {
 					channel: name,
-					target: where,
+					target: this.#where,
 				});
-				relistened(channel);
+				this.#relistened(channel);
 				listeners.forEach((l) => {
 					if (channel.listeners.has(l) && l.onlisten) {
 						// As for a listener's fn in onnotify: one listener's error must not stop the
@@ -701,22 +709,22 @@ function Listen(options: Options) {
 						guarded(
 							log.listen,
 							"onlisten of channel {channel} at {target} threw",
-							{ channel: name, target: where },
+							{ channel: name, target: this.#where },
 							l.onlisten,
 						);
 					}
 				});
 			},
 			(error: unknown) => {
-				if (closing || channel_by_name.get(name) !== channel) {
+				if (this.#closing || this.#channel_by_name.get(name) !== channel) {
 					return;
 				}
 
 				channel.retries++;
-				const delay = backoff_seconds(options.backoff, channel.retries);
-				channel.timer = setTimeout(() => {
-					if (!closing && channel_by_name.get(name) === channel) {
-						relisten(channel, name);
+				const delay = backoff_seconds(this.#options.backoff, channel.retries);
+				channel.timer = this.#timers.setTimeout(() => {
+					if (!this.#closing && this.#channel_by_name.get(name) === channel) {
+						this.#relisten(channel, name);
 					}
 				}, delay * 1000);
 				// At warning only if the server refused the LISTEN itself (an ERROR); a FATAL or PANIC
@@ -729,7 +737,7 @@ function Listen(options: Options) {
 					"LISTEN {channel} at {target} failed ({retries} in a row); next attempt in {delay} ms: {reason}",
 					{
 						channel: name,
-						target: where,
+						target: this.#where,
 						retries: channel.retries,
 						delay: Math.round(delay * 1000),
 						reason: reason(error),
@@ -744,16 +752,16 @@ function Listen(options: Options) {
 	 * Takes `channel` off the channels whose LISTEN is sent again since the listener connection
 	 * closed, and logs once the last of them listens again.
 	 */
-	function relistened(channel: Channel) {
-		if (relistening === null || !relistening.channels.delete(channel)) {
+	#relistened(channel: Channel) {
+		if (this.#relistening === null || !this.#relistening.channels.delete(channel)) {
 			return;
 		}
-		if (relistening.channels.size === 0) {
+		if (this.#relistening.channels.size === 0) {
 			log.listen.info(
 				"listening again on all channels at {target}, {secs} s after their connection closed",
-				{ target: where, secs: tenths(now() - relistening.since) },
+				{ target: this.#where, secs: tenths(this.#timers.now() - this.#relistening.since) },
 			);
-			relistening = null;
+			this.#relistening = null;
 		}
 	}
 
@@ -762,21 +770,21 @@ function Listen(options: Options) {
 	 * connection is lost, which ends every LISTEN anyway, is only logged.
 	 * @param name - the channel's name
 	 */
-	async function unlisten_quietly(name: string) {
-		const x = sql;
-		if (closing || !x) {
+	async #unlisten_quietly(name: string) {
+		const x = this.#sql;
+		if (this.#closing || !x) {
 			return;
 		}
 		try {
 			await x`unlisten ${x.unsafe(identifier(name))}`;
 			log.listen.debug(
 				"stopped listening on channel {channel} at {target}: its last listener left",
-				{ channel: name, target: where },
+				{ channel: name, target: this.#where },
 			);
 		} catch (error) {
 			log.listen.debug("UNLISTEN {channel} at {target} failed: {reason}", {
 				channel: name,
-				target: where,
+				target: this.#where,
 				reason: reason(error),
 				error,
 			});
@@ -787,33 +795,33 @@ function Listen(options: Options) {
 	 * Forgets a channel that has no listeners left, and ends the listener connection if no channel
 	 * remains. The server gets an UNLISTEN only if the channel's latest LISTEN succeeded on the
 	 * connection that is open: a LISTEN that failed, or that a lost connection ended, left nothing to
-	 * UNLISTEN, and one in flight is followed by an UNLISTEN once it succeeds (see relisten()).
+	 * UNLISTEN, and one in flight is followed by an UNLISTEN once it succeeds (see #relisten()).
 	 * @param channel - the channel
 	 * @param name - the channel's name
 	 */
-	async function retire(channel: Channel, name: string) {
-		if (channel_by_name.get(name) === channel) {
-			channel_by_name.delete(name);
+	async #retire(channel: Channel, name: string) {
+		if (this.#channel_by_name.get(name) === channel) {
+			this.#channel_by_name.delete(name);
 		}
 		if (channel.timer !== null) {
-			clearTimeout(channel.timer);
+			this.#timers.clearTimeout(channel.timer);
 		}
-		if (relistening !== null) {
-			relistening.channels.delete(channel);
-			if (relistening.channels.size === 0) {
-				relistening = null;
+		if (this.#relistening !== null) {
+			this.#relistening.channels.delete(channel);
+			if (this.#relistening.channels.size === 0) {
+				this.#relistening = null;
 			}
 		}
-		const x = sql;
-		if (closing || !x) {
+		const x = this.#sql;
+		if (this.#closing || !x) {
 			return;
 		}
 
 		if (channel.listening) {
-			await unlisten_quietly(name);
+			await this.#unlisten_quietly(name);
 		}
-		if (channel_by_name.size === 0 && sql === x) {
-			sql = null;
+		if (this.#channel_by_name.size === 0 && this.#sql === x) {
+			this.#sql = null;
 			// At once, since nothing needs the connection now: an attempt to connect again, to a server
 			// that doesn't answer, would hold unlisten() until connect_timeout. The channel's LISTEN,
 			// which may wait for that attempt, is canceled first, so that the end doesn't fail it
@@ -824,8 +832,8 @@ function Listen(options: Options) {
 		}
 	}
 
-	/** @returns a new channel named `name`, with its LISTEN sent, and recorded in `channel_by_name` */
-	function opened(name: string) {
+	/** @returns a new channel named `name`, with its LISTEN sent, and recorded in `#channel_by_name` */
+	#opened(name: string) {
 		const channel: Channel = {
 			listeners: new Set(),
 			state: {},
@@ -835,16 +843,16 @@ function Listen(options: Options) {
 			retries: 0,
 			timer: null,
 		};
-		// Not stored if the LISTEN cannot be sent, which connection() may throw for
-		send_listen(channel, name).then(
+		// Not stored if the LISTEN cannot be sent, which #connection() may throw for
+		this.#send_listen(channel, name).then(
 			() =>
 				log.listen.debug("listening on channel {channel} at {target}", {
 					channel: name,
-					target: where,
+					target: this.#where,
 				}),
 			() => {},
 		);
-		channel_by_name.set(name, channel);
+		this.#channel_by_name.set(name, channel);
 		return channel;
 	}
 
@@ -855,22 +863,34 @@ function Listen(options: Options) {
 	 * @param onlisten - called once the channel is listening, and again each time it is listening
 	 *   again, after its connection closed. If the first call throws, listen() removes the listener
 	 *   and rejects with the error.
-	 * @returns the channel's `state` (see `channel_by_name`) and `unlisten()`, which removes this listener
+	 * @returns the channel's `state` (see `#channel_by_name`) and `unlisten()`, which removes this listener
 	 */
-	async function listen(name: string, fn: Listener["fn"], onlisten?: Listener["onlisten"]) {
-		if (closing) {
-			throw Errors.connection("CONNECTION_ENDED", options, options.host[0], options.port[0]);
+	async listen(name: string, fn: Listener["fn"], onlisten?: Listener["onlisten"]) {
+		if (this.#closing) {
+			throw Errors.connection(
+				"CONNECTION_ENDED",
+				this.#options,
+				this.#options.host[0],
+				this.#options.port[0],
+			);
 		}
 
 		const listener = { fn, onlisten },
-			channel = channel_by_name.get(name) ?? opened(name);
+			channel = this.#channel_by_name.get(name) ?? this.#opened(name),
+			unlisten = async () => {
+				if (!channel.listeners.delete(listener) || channel.listeners.size) {
+					return;
+				}
+
+				await this.#retire(channel, name);
+			};
 		if (channel.timer !== null) {
 			// The channel's latest LISTEN failed, and the channel waits to send it again. Sending it
 			// now makes this listen() await a new attempt, instead of rejecting with the failed
-			// LISTEN's error. relisten() runs before this listener joins, so that only listen() calls
+			// LISTEN's error. #relisten() runs before this listener joins, so that only listen() calls
 			// this listener's onlisten.
-			clearTimeout(channel.timer);
-			relisten(channel, name);
+			this.#timers.clearTimeout(channel.timer);
+			this.#relisten(channel, name);
 		}
 
 		channel.listeners.add(listener);
@@ -879,7 +899,7 @@ function Listen(options: Options) {
 		} catch (error) {
 			channel.listeners.delete(listener);
 			if (channel.listeners.size === 0) {
-				await retire(channel, name);
+				await this.#retire(channel, name);
 			}
 			throw error;
 		}
@@ -895,14 +915,6 @@ function Listen(options: Options) {
 		}
 
 		return { state: channel.state, unlisten };
-
-		async function unlisten() {
-			if (!channel.listeners.delete(listener) || channel.listeners.size) {
-				return;
-			}
-
-			await retire(channel, name);
-		}
 	}
 }
 
