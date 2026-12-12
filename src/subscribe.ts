@@ -116,8 +116,9 @@ export default class Subscribe {
 			no_subscribe: true,
 			role: "replication",
 		});
-		const end = this.sql.end,
-			close = this.sql.close;
+		const sql = this.sql,
+			end = sql.end,
+			close = sql.close;
 		this.sql.end = async () => {
 			this.#ended = true;
 			if (this.#current) {
@@ -137,7 +138,10 @@ export default class Subscribe {
 			slot: this.#slot,
 			where: this.#where,
 			timers: this.#timers,
-			parsers: this.sql.options.parsers,
+			// Read at each message, as the application may replace it
+			get parsers() {
+				return sql.options.parsers;
+			},
 			transform: options.transform,
 			handled: (lsn) => {
 				if (this.#poison === null || lsn >= this.#poison) {

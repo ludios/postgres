@@ -123,8 +123,12 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 
 	Object.assign(sql, {
 		largeObject: largeObject.bind(null, sql),
+		// The replication pool is a property of the function too, as it always was
 		subscribe: subscriptions
-			? (...args: Parameters<Subscribe["subscribe"]>) => subscriptions.subscribe(...args)
+			? Object.assign(
+					(...args: Parameters<Subscribe["subscribe"]>) => subscriptions.subscribe(...args),
+					{ sql: subscriptions.sql },
+				)
 			: null,
 		CLOSE,
 		END: CLOSE,
