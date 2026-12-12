@@ -988,71 +988,6 @@ export class Pool {
 		}
 	}
 
-	#connect() {
-		this.#opening++;
-		if (this.#outage !== null) {
-			this.#outage.retrying = true;
-		}
-		this.#watch();
-		(this.#options.open || startup)(
-			this.#options,
-			this.#signal,
-			this.#replacing.length ? this.#replacing.shift() : 0,
-		).then(
-			(ready) => this.#opened(ready),
-			(error: Failure) => this.#failed(error),
-		);
-	}
-
-	#grow() {
-		if (this.#ending && this.#waiting.length === 0) {
-			return;
-		}
-
-		if (this.#outage !== null) {
-			const current = this.#outage;
-			if (
-				this.#opening ||
-				!this.#waiting.length ||
-				current.timer ||
-				[...this.#connections].some((x) => x.loading)
-			) {
-				return;
-			}
-			const remaining = current.next_attempt - this.#timers.now();
-			if (remaining > 0) {
-				current.timer = this.#timers.setTimeout(() => {
-					current.timer = null;
-					this.#grow();
-				}, remaining);
-			} else {
-				this.#connect();
-			}
-			return;
-		}
-
-		let loading = 0;
-		for (const c of this.#connections) {
-			if (c.loading) {
-				loading++;
-			}
-		}
-
-		const wanted = Math.max(
-			Math.min(
-				this.#waiting.length - this.#opening - loading,
-				this.#options.max - this.#connections.size - this.#opening,
-			),
-			this.#used && !this.#ending
-				? Math.min(this.#options.min, this.#options.max) - this.#connections.size - this.#opening
-				: 0,
-		);
-
-		for (let i = 0; i < wanted; i++) {
-			this.#connect();
-		}
-	}
-
 	#run(c: Pooled, job: Waiting & (QueryJob | DescribeJob)) {
 		this.#started(job);
 		// A cancel() that came after the job left the queue, from code that ran meanwhile (such as a
@@ -1181,6 +1116,71 @@ export class Pool {
 		});
 		job.resolve(x);
 		return x;
+	}
+
+	#connect() {
+		this.#opening++;
+		if (this.#outage !== null) {
+			this.#outage.retrying = true;
+		}
+		this.#watch();
+		(this.#options.open || startup)(
+			this.#options,
+			this.#signal,
+			this.#replacing.length ? this.#replacing.shift() : 0,
+		).then(
+			(ready) => this.#opened(ready),
+			(error: Failure) => this.#failed(error),
+		);
+	}
+
+	#grow() {
+		if (this.#ending && this.#waiting.length === 0) {
+			return;
+		}
+
+		if (this.#outage !== null) {
+			const current = this.#outage;
+			if (
+				this.#opening ||
+				!this.#waiting.length ||
+				current.timer ||
+				[...this.#connections].some((x) => x.loading)
+			) {
+				return;
+			}
+			const remaining = current.next_attempt - this.#timers.now();
+			if (remaining > 0) {
+				current.timer = this.#timers.setTimeout(() => {
+					current.timer = null;
+					this.#grow();
+				}, remaining);
+			} else {
+				this.#connect();
+			}
+			return;
+		}
+
+		let loading = 0;
+		for (const c of this.#connections) {
+			if (c.loading) {
+				loading++;
+			}
+		}
+
+		const wanted = Math.max(
+			Math.min(
+				this.#waiting.length - this.#opening - loading,
+				this.#options.max - this.#connections.size - this.#opening,
+			),
+			this.#used && !this.#ending
+				? Math.min(this.#options.min, this.#options.max) - this.#connections.size - this.#opening
+				: 0,
+		);
+
+		for (let i = 0; i < wanted; i++) {
+			this.#connect();
+		}
 	}
 
 	#drain() {
