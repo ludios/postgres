@@ -943,8 +943,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 		if (ending) {
 			finishing();
 		} else {
-			// Not only grow(): in an outage, pick() lets a waiting job go on a busy connection
-			drain();
+			grow();
 		}
 	}
 
