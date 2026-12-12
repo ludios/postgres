@@ -22,6 +22,17 @@ export class Writer {
 		return this.#i;
 	}
 
+	/** Makes room for `n` more bytes, in a larger buffer if `#b` is too small. */
+	#fit(n: number) {
+		if (this.#b.length - this.#i >= n) {
+			return;
+		}
+
+		const prev = this.#b;
+		this.#b = Buffer.allocUnsafe(Math.max(this.#size, prev.length * 2, this.#i + n));
+		prev.copy(this.#b, 0, 0, this.#i);
+	}
+
 	/**
 	 * Starts a message, and leaves room for its length, which end() writes.
 	 * @param x - the message's type byte
@@ -78,21 +89,6 @@ export class Writer {
 		return this;
 	}
 
-	/**
-	 * Writes a parameter: the length of `x` in bytes and then `x`, or the length -1 alone for null
-	 * and undefined.
-	 */
-	value(x: Value) {
-		if (x === null || x === undefined) {
-			return this.i32(-1);
-		}
-		const n = this.#i;
-		this.#i += 4;
-		this.bytes(x);
-		this.#b.writeInt32BE(this.#i - n - 4, n);
-		return this;
-	}
-
 	u8(x: number) {
 		this.#fit(1);
 		this.#b[this.#i++] = x;
@@ -121,6 +117,21 @@ export class Writer {
 	}
 
 	/**
+	 * Writes a parameter: the length of `x` in bytes and then `x`, or the length -1 alone for null
+	 * and undefined.
+	 */
+	value(x: Value) {
+		if (x === null || x === undefined) {
+			return this.i32(-1);
+		}
+		const n = this.#i;
+		this.#i += 4;
+		this.bytes(x);
+		this.#b.writeInt32BE(this.#i - n - 4, n);
+		return this;
+	}
+
+	/**
 	 * Drops what was written after the first `n` bytes.
 	 * @param n - what `length` was at some time since the last take()
 	 */
@@ -141,17 +152,6 @@ export class Writer {
 		}
 		this.#i = this.#at = 0;
 		return out;
-	}
-
-	/** Makes room for `n` more bytes, in a larger buffer if `#b` is too small. */
-	#fit(n: number) {
-		if (this.#b.length - this.#i >= n) {
-			return;
-		}
-
-		const prev = this.#b;
-		this.#b = Buffer.allocUnsafe(Math.max(this.#size, prev.length * 2, this.#i + n));
-		prev.copy(this.#b, 0, 0, this.#i);
 	}
 }
 
