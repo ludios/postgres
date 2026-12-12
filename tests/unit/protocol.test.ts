@@ -163,7 +163,7 @@ const stream = Buffer.concat(messages);
  */
 function collect(chunks: Buffer[]) {
 	const out: string[] = [],
-		frames = p.Frames((type, buffer, start, end) =>
+		frames = new p.Frames((type, buffer, start, end) =>
 			out.push(String.fromCharCode(type) + (end - start)),
 		);
 	chunks.forEach((x) => frames.push(x));
@@ -191,7 +191,7 @@ test("Frames on a shared read buffer keeps what it has not framed when paused, a
 	const expected = collect([stream]),
 		shared = Buffer.alloc(stream.length),
 		out: string[] = [],
-		frames = p.Frames((type, buffer, start, end) => {
+		frames = new p.Frames((type, buffer, start, end) => {
 			out.push(String.fromCharCode(type) + (end - start));
 			if (type === 84) {
 				frames.pause();
@@ -212,7 +212,7 @@ test("Frames on a shared read buffer keeps what it has not framed when paused, a
 test("Frames owning a shared read buffer hands over messages that stay intact after the buffer is reused", async () => {
 	const shared = Buffer.alloc(stream.length),
 		kept: Buffer[] = [],
-		frames = p.Frames((type, buffer, start, end) => {
+		frames = new p.Frames((type, buffer, start, end) => {
 			if (frames.owns(buffer)) {
 				kept.push(buffer.subarray(start, end));
 			}
@@ -234,7 +234,7 @@ test("Frames owning a shared read buffer hands over messages that stay intact af
 
 test("Frames hands over the whole message buffer", async () => {
 	let got;
-	p.Frames(
+	new p.Frames(
 		(type, buffer, start, end) =>
 			type === 67 && (got = buffer.toString("utf8", start + 5, end - 1)),
 	).push(stream);
@@ -243,7 +243,7 @@ test("Frames hands over the whole message buffer", async () => {
 
 test("Frames pauses mid-chunk and resumes without a new push", async () => {
 	const out: string[] = [];
-	const frames = p.Frames((type) => {
+	const frames = new p.Frames((type) => {
 		out.push(String.fromCharCode(type));
 		if (type === 84) {
 			frames.pause();
@@ -460,7 +460,7 @@ function handed_over(
 	const all = Buffer.concat(ms.map(([type, body]) => framed(type, body))),
 		buffer = Buffer.alloc(all.length + 1),
 		out: [number, Buffer][] = [],
-		frames = p.Frames((type, x, start, end) => {
+		frames = new p.Frames((type, x, start, end) => {
 			out.push([
 				type,
 				frames.owns(x) ? x.subarray(start, end) : Buffer.from(x.subarray(start, end)),

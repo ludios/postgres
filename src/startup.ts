@@ -270,7 +270,7 @@ function attempt(options: Options, host: string | null, port: number, signal: Si
 					// Only refused: the attempt destroys the socket once it has settled with the error. A
 					// socket destroyed first may close at once (as on Cloudflare Workers), which settles the
 					// attempt with CONNECTION_CLOSED instead
-					frames = p.Frames(frame, false, refuse),
+					frames = new p.Frames(frame, false, refuse),
 					rows: string[] = [];
 
 				let probing = false,

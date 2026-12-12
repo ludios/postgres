@@ -273,209 +273,221 @@ export function run(
 
 const largest = 0x40000000;
 
-/**
- * Splits what the socket reads into the server's messages.
- * @param onframe - called with each message: its type byte, and the buffer with the start and end of
- *   the message in it
- * @param shared - whether the buffers pushed are reused by the socket, so that a message kept past
- *   the call of `onframe` (while paused, or when own() says so) must be copied
- * @param onerror - called with the error of a message whose length is invalid
- */
-export function Frames(
-	onframe: (type: number, x: Buffer, start: number, end: number) => void,
-	shared = false,
-	onerror: ((error: Error) => void) | null = null,
-) {
-	const chunks: Buffer[] = [],
-		owned = new WeakSet();
+/** Splits what the socket reads into the server's messages */
+export class Frames {
+	readonly #onframe: (type: number, x: Buffer, start: number, end: number) => void;
+	readonly #shared: boolean;
+	readonly #onerror: ((error: Error) => void) | null;
+	readonly #chunks: Buffer[] = [];
+	readonly #owned = new WeakSet();
+	#data: Buffer | null = null;
+	#owning = false;
+	#at = 0;
+	#part: Buffer | null = null;
+	#filled = 0;
+	#paused = false;
+	#running = false;
+	#broken = false;
 
-	let data: Buffer | null = null,
-		owning = false,
-		at = 0,
-		part: Buffer | null = null,
-		filled = 0,
-		paused = false,
-		running = false,
-		broken = false;
+	/**
+	 * @param onframe - called with each message: its type byte, and the buffer with the start and end of
+	 *   the message in it
+	 * @param shared - whether the buffers pushed are reused by the socket, so that a message kept past
+	 *   the call of `onframe` (while paused, or when own() says so) must be copied
+	 * @param onerror - called with the error of a message whose length is invalid
+	 */
+	constructor(
+		onframe: (type: number, x: Buffer, start: number, end: number) => void,
+		shared = false,
+		onerror: ((error: Error) => void) | null = null,
+	) {
+		this.#onframe = onframe;
+		this.#shared = shared;
+		this.#onerror = onerror;
+	}
 
-	return {
-		push(x: Buffer) {
-			if (broken) {
-				return;
-			}
+	push(x: Buffer) {
+		if (this.#broken) {
+			return;
+		}
 
-			chunks.push(shared && (paused || owning) ? own(x) : x);
-			pump();
-		},
-		get paused() {
-			return paused;
-		},
-		owns(x: Buffer) {
-			return !shared || owned.has(x);
-		},
-		own(x: boolean) {
-			owning = x;
-			if (x) {
-				settle();
-			}
-		},
-		pause() {
-			paused = true;
-			settle();
-		},
-		resume() {
-			paused = false;
-			pump();
-		},
-	};
+		this.#chunks.push(this.#shared && (this.#paused || this.#owning) ? this.#copy(x) : x);
+		this.#pump();
+	}
 
-	function own(x: Buffer) {
+	get paused() {
+		return this.#paused;
+	}
+
+	owns(x: Buffer) {
+		return !this.#shared || this.#owned.has(x);
+	}
+
+	own(x: boolean) {
+		this.#owning = x;
+		if (x) {
+			this.#settle();
+		}
+	}
+
+	pause() {
+		this.#paused = true;
+		this.#settle();
+	}
+
+	resume() {
+		this.#paused = false;
+		this.#pump();
+	}
+
+	#copy(x: Buffer) {
 		const copy = Buffer.from(x);
-		owned.add(copy);
+		this.#owned.add(copy);
 		return copy;
 	}
 
-	function settle() {
-		if (!shared) {
+	#settle() {
+		if (!this.#shared) {
 			return;
 		}
 
-		if (data && at < data.length && !owned.has(data)) {
-			data = own(data.subarray(at));
-			at = 0;
+		if (this.#data && this.#at < this.#data.length && !this.#owned.has(this.#data)) {
+			this.#data = this.#copy(this.#data.subarray(this.#at));
+			this.#at = 0;
 		}
-		for (let i = 0; i < chunks.length; i++) {
-			if (!owned.has(chunks[i])) {
-				chunks[i] = own(chunks[i]);
+		for (let i = 0; i < this.#chunks.length; i++) {
+			if (!this.#owned.has(this.#chunks[i])) {
+				this.#chunks[i] = this.#copy(this.#chunks[i]);
 			}
 		}
 	}
 
-	function pump() {
-		if (running) {
+	#pump() {
+		if (this.#running) {
 			return;
 		}
 
-		running = true;
+		this.#running = true;
 		try {
 			while (true) {
 				// onframe() may pause, and a bad length breaks
-				if (broken || paused) {
+				if (this.#broken || this.#paused) {
 					break;
 				}
-				const chunk = data !== null && at < data.length ? data : next();
+				const chunk =
+					this.#data !== null && this.#at < this.#data.length ? this.#data : this.#next();
 				if (chunk === null) {
 					break;
 				}
-				if (part !== null) {
-					fill(chunk, part);
+				if (this.#part !== null) {
+					this.#fill(chunk, this.#part);
 				} else {
-					frame(chunk);
+					this.#frame(chunk);
 				}
 			}
 		} finally {
-			running = false;
+			this.#running = false;
 		}
 	}
 
-	function invalid(length: number) {
+	#invalid(length: number) {
 		if (length >= 4 && length <= largest) {
 			return false;
 		}
 
-		broken = true;
-		chunks.length = 0;
-		data = part = null;
-		at = filled = 0;
+		this.#broken = true;
+		this.#chunks.length = 0;
+		this.#data = this.#part = null;
+		this.#at = this.#filled = 0;
 		const failure = Object.assign(
 			new Error("The server sent a message with an invalid length (" + length + ")"),
 			{ code: "PROTOCOL_ERROR" },
 		);
-		if (onerror) {
-			onerror(failure);
+		if (this.#onerror) {
+			this.#onerror(failure);
 		}
 		return true;
 	}
 
 	/** @returns the next chunk, which becomes `data`, read from its start; or null if none waits */
-	function next() {
-		data = chunks.shift() ?? null;
-		at = 0;
-		return data;
+	#next() {
+		this.#data = this.#chunks.shift() ?? null;
+		this.#at = 0;
+		return this.#data;
 	}
 
 	/**
 	 * Reads the frame at `at` of `chunk` (the current `data`), if the chunk holds it whole; else
 	 * starts a partial frame with the rest of the chunk.
 	 */
-	function frame(chunk: Buffer) {
-		const left = chunk.length - at;
+	#frame(chunk: Buffer) {
+		const left = chunk.length - this.#at;
 		if (left < 5) {
-			return start(chunk, 5);
+			return this.#start(chunk, 5);
 		}
 
-		const length = chunk.readInt32BE(at + 1);
-		if (invalid(length)) {
+		const length = chunk.readInt32BE(this.#at + 1);
+		if (this.#invalid(length)) {
 			return;
 		}
 
-		const end = at + 1 + length;
+		const end = this.#at + 1 + length;
 		if (end > chunk.length) {
-			return start(chunk, end - at);
+			return this.#start(chunk, end - this.#at);
 		}
 
-		const begin = at;
-		at = end;
-		onframe(chunk[begin], chunk, begin, end);
+		const begin = this.#at;
+		this.#at = end;
+		this.#onframe(chunk[begin], chunk, begin, end);
 	}
 
 	/** Starts a partial frame of `length` bytes with the rest of `chunk` */
-	function start(chunk: Buffer, length: number) {
+	#start(chunk: Buffer, length: number) {
 		const x = Buffer.allocUnsafe(length);
-		part = x;
-		if (shared) {
-			owned.add(x);
+		this.#part = x;
+		if (this.#shared) {
+			this.#owned.add(x);
 		}
-		filled = chunk.copy(x, 0, at);
-		at = chunk.length;
+		this.#filled = chunk.copy(x, 0, this.#at);
+		this.#at = chunk.length;
 	}
 
 	/**
 	 * Fills partial frame `x` (the current `part`) from `chunk` (the current `data`), and reads the
 	 * frame once it is whole. A partial frame of 5 bytes is a header, which gives the frame's length.
 	 */
-	function fill(chunk: Buffer, x: Buffer) {
-		const n = chunk.copy(x, filled, at, at + x.length - filled);
-		filled += n;
-		at += n;
-		if (filled < x.length) {
+	#fill(chunk: Buffer, x: Buffer) {
+		const n = chunk.copy(x, this.#filled, this.#at, this.#at + x.length - this.#filled);
+		this.#filled += n;
+		this.#at += n;
+		if (this.#filled < x.length) {
 			return;
 		}
 
 		if (x.length === 5) {
 			const length = x.readInt32BE(1);
-			if (invalid(length)) {
+			if (this.#invalid(length)) {
 				return;
 			}
 
 			const whole = Buffer.allocUnsafe(1 + length);
-			part = whole;
-			if (shared) {
-				owned.add(whole);
+			this.#part = whole;
+			if (this.#shared) {
+				this.#owned.add(whole);
 			}
-			filled = x.copy(whole);
-			if (filled === whole.length) {
-				done(whole);
+			this.#filled = x.copy(whole);
+			if (this.#filled === whole.length) {
+				this.#done(whole);
 			}
 			return;
 		}
-		done(x);
+		this.#done(x);
 	}
 
 	/** Reads whole frame `x`, the current `part` */
-	function done(x: Buffer) {
-		part = null;
-		onframe(x[0], x, 0, x.length);
+	#done(x: Buffer) {
+		this.#part = null;
+		this.#onframe(x[0], x, 0, x.length);
 	}
 }
 

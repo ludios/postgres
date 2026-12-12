@@ -142,7 +142,7 @@ test("Startup with target_session_attrs standby and no standby", async () => {
 test("Cancel reaches the backend", async () => {
 	const ready = await open(base as Options),
 		types: string[] = [],
-		frames = Frames((type) => types.push(String.fromCharCode(type)));
+		frames = new Frames((type) => types.push(String.fromCharCode(type)));
 	await using _end = defer(() => ready.socket.end());
 	ready.socket.ondata = (x) => frames.push(x);
 	ready.socket.resume();

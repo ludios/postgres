@@ -334,7 +334,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		open = new Set<Exchange>(),
 		prepared = new Map<string, Entry>(),
 		out = new p.Writer(),
-		frames = p.Frames(frame, socket.shared, abandon),
+		frames = new p.Frames(frame, socket.shared, abandon),
 		// The connection's target, as its log lines name it
 		where = target(options, ready.host, ready.port);
 
