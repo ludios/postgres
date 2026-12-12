@@ -68,7 +68,7 @@ const answers = {
  * own, such as the rollback of an unsafe transaction; "local", a query that failed before it was
  * written.
  */
-export type Exchange =
+type Exchange =
 	| QueryExchange
 	| SimpleExchange
 	| StepExchange
@@ -154,7 +154,7 @@ type Cursor = {
 };
 
 /** A query of the extended protocol */
-export type QueryExchange = UserBase &
+type QueryExchange = UserBase &
 	Reading &
 	Copying & {
 		kind: "query";
@@ -198,10 +198,10 @@ export type QueryExchange = UserBase &
 	};
 
 /** A query exchange with a cursor */
-export type CursorExchange = QueryExchange & { cursor: Cursor };
+type CursorExchange = QueryExchange & { cursor: Cursor };
 
 /** A query of the simple protocol */
-export type SimpleExchange = UserBase &
+type SimpleExchange = UserBase &
 	Reading &
 	Copying & {
 		kind: "simple";
@@ -211,7 +211,7 @@ export type SimpleExchange = UserBase &
 	};
 
 /** The next rows of a cursor's named portal: an Execute, or a Close once the cursor ends */
-export type StepExchange = UserBase &
+type StepExchange = UserBase &
 	Reading & {
 		kind: "step";
 		/** The cursor's exchange */
@@ -227,7 +227,7 @@ export type StepExchange = UserBase &
 	};
 
 /** A Describe of a statement, for the pool: resolves with the statement's parameter types and columns */
-export type DescribeExchange = Base & {
+type DescribeExchange = Base & {
 	kind: "describe";
 	query: null;
 	text: string;
@@ -243,13 +243,13 @@ export type DescribeExchange = Base & {
 };
 
 /** The connection's own work: the rollback of an unsafe transaction */
-export type InternalExchange = Base & {
+type InternalExchange = Base & {
 	kind: "internal";
 	query: null;
 };
 
 /** A query that failed before it was written, or a step that wrote nothing: settles without the server */
-export type LocalExchange = UserBase & {
+type LocalExchange = UserBase & {
 	kind: "local";
 	/** For a step: the cursor's exchange, which the step closes */
 	origin: CursorExchange | null;
@@ -1824,7 +1824,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		if (item.kind !== "simple") {
 			result.columns = result.columns || item.columns;
 		}
-		item.query.described = result.statement = statement_of(item, result.columns || []);
+		item.query.completed = result.statement = statement_of(item, result.columns || []);
 
 		if (item.kind === "simple") {
 			finalize_copy(item, command, count);
@@ -2697,7 +2697,8 @@ function finish(x: UserExchange | LocalExchange) {
 
 /**
  * @param x - an exchange whose statement the server has completed
- * @param columns - the columns of that statement's result
+ * @param columns - for a simple exchange, whose text may have several statements: the columns of
+ *   the completed statement's result
  * @returns what `.statement` gives for the result, and for the exchange's query
  */
 function statement_of(x: UserExchange, columns: Column[]): Described {
@@ -2710,7 +2711,7 @@ function statement_of(x: UserExchange, columns: Column[]): Described {
 		name: statement.name,
 		string: statement.text,
 		types: params || (entry && entry.oids) || [],
-		columns,
+		columns: x.columns || [],
 	};
 }
 

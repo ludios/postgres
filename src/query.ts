@@ -59,7 +59,7 @@ export class Query extends Promise<any> {
 	/** The `{ pid, secret }` of the backend process whose connection ran this Query. */
 	declare state: Backend | null;
 	/** The statement that the server completed last for this Query, as `.statement` gives it */
-	declare described: Described | null;
+	declare completed: Described | null;
 	declare active: boolean;
 	declare executed: boolean;
 	declare settled: boolean;
@@ -131,7 +131,7 @@ export class Query extends Promise<any> {
 		this.options = options;
 
 		this.state = null;
-		this.described = null;
+		this.completed = null;
 		this.active = false;
 		this.executed = false;
 		this.settled = false;
@@ -190,7 +190,7 @@ export class Query extends Promise<any> {
 	}
 
 	get statement() {
-		return this.described;
+		return this.completed;
 	}
 
 	build() {
