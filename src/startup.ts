@@ -564,45 +564,6 @@ class Auth {
 	}
 
 	/**
-	 * @param x - an authentication message of the server
-	 * @returns the message that answers it; null if the server's message doesn't need an answer
-	 */
-	async respond(x: Buffer) {
-		const type = x.readInt32BE(5);
-		if ((type === 3 || type === 5) && this.#binding === "require") {
-			throw unbound(
-				"the server asked for " + (type === 3 ? "a cleartext" : "an MD5") + " password",
-			);
-		}
-
-		if (type === 3) {
-			this.method = "cleartext";
-			return p.Password(await this.#password());
-		}
-		if (type === 5) {
-			this.method = "md5";
-			return p.Password(
-				"md5" +
-					md5(
-						Buffer.concat([
-							Buffer.from(md5((await this.#password()) + this.#user)),
-							x.subarray(9, 13),
-						]),
-					),
-			);
-		}
-		return type === 0
-			? this.#ok()
-			: type === 10
-				? this.#start(x)
-				: type === 11
-					? this.#proceed(x, await this.#password())
-					: type === 12
-						? this.#finish(x)
-						: unsupported(type);
-	}
-
-	/**
 	 * Starts SCRAM: chooses a mechanism of those that the server offers.
 	 * @param x - AuthenticationSASL
 	 * @returns the SASLInitialResponse
@@ -752,6 +713,45 @@ class Auth {
 		// A local, so that the application's function is not called with this object as its `this`
 		const pass = this.#pass;
 		return Promise.resolve(typeof pass === "function" ? pass() : pass);
+	}
+
+	/**
+	 * @param x - an authentication message of the server
+	 * @returns the message that answers it; null if the server's message doesn't need an answer
+	 */
+	async respond(x: Buffer) {
+		const type = x.readInt32BE(5);
+		if ((type === 3 || type === 5) && this.#binding === "require") {
+			throw unbound(
+				"the server asked for " + (type === 3 ? "a cleartext" : "an MD5") + " password",
+			);
+		}
+
+		if (type === 3) {
+			this.method = "cleartext";
+			return p.Password(await this.#password());
+		}
+		if (type === 5) {
+			this.method = "md5";
+			return p.Password(
+				"md5" +
+					md5(
+						Buffer.concat([
+							Buffer.from(md5((await this.#password()) + this.#user)),
+							x.subarray(9, 13),
+						]),
+					),
+			);
+		}
+		return type === 0
+			? this.#ok()
+			: type === 10
+				? this.#start(x)
+				: type === 11
+					? this.#proceed(x, await this.#password())
+					: type === 12
+						? this.#finish(x)
+						: unsupported(type);
 	}
 }
 
