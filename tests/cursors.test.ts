@@ -269,47 +269,29 @@ test("A cursor in a transaction that resumes while another query waits on its de
 	]);
 });
 
-test("A cursor on a reserved connection keeps its rows from a query made while it runs", async () => {
-	await using sql = postgres(options);
-	using reserved = await sql.reserve();
-	const batches: number[][] = [];
-	const cursor = reserved`select generate_series(1, 6) as x`.cursor(2, async (rows) => {
-		batches.push(rows.map((r) => r.x));
-		await delay(50);
-	});
-	cursor.catch(() => {});
-	while (!batches.length) {
-		await delay(2);
-	}
-	const [{ a }] = await reserved`select 'q1' as a`;
-	await cursor;
-	expect([a, batches]).toEqual([
-		"q1",
-		[
-			[1, 2],
-			[3, 4],
-			[5, 6],
-		],
-	]);
-});
-
-test("A query made on a reserved connection while a cursor runs waits until the cursor has finished", async () => {
-	await using sql = postgres(options);
-	using reserved = await sql.reserve();
-	const order: string[] = [];
-	const cursor = reserved`select generate_series(1, 6) as x`.cursor(2, async (rows) => {
-		order.push("batch " + rows.map((r) => r.x).join());
-		await delay(20);
-	});
-	cursor.catch(() => {});
-	while (!order.length) {
-		await delay(2);
-	}
-	// Not awaited in the cursor's callback: the two would then wait for each other
-	const query = reserved`select 'q1' as a`.then(([{ a }]) => order.push(a));
-	await Promise.all([cursor, query]);
-	expect(order).toEqual(["batch 1,2", "batch 3,4", "batch 5,6", "q1"]);
-});
+test.each([false, true])(
+	"A query made on a reserved connection between a cursor's batches waits for the cursor's last rows (in a transaction opened by hand: %s)",
+	async (begun) => {
+		await using sql = postgres(options);
+		using reserved = await sql.reserve();
+		if (begun) {
+			await reserved`begin`;
+		}
+		const order: string[] = [];
+		let query: Promise<unknown> | undefined;
+		await reserved`select generate_series(1, 6) as x`.cursor(2, async (rows) => {
+			order.push("batch " + rows.map((r) => r.x).join());
+			// Not awaited, and not returned: the cursor and the query would wait for each other
+			query ??= reserved`select 'q1' as a`.then(([{ a }]) => order.push(a));
+			await delay(10);
+		});
+		await query;
+		if (begun) {
+			await reserved`rollback`;
+		}
+		expect(order).toEqual(["batch 1,2", "batch 3,4", "batch 5,6", "q1"]);
+	},
+);
 
 test("A cursor that outlives its transaction is rejected instead of running in the next one", async () => {
 	await using sql = postgres({ ...options, max: 1 });

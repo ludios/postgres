@@ -653,13 +653,22 @@ declare namespace postgres {
 			cb: (row: NonNullable<TRow[number]>, result: ExecutionResult<TRow[number]>) => void,
 		): Promise<ExecutionResult<TRow[number]>>;
 
-		/** Rows in batches: `for await (const rows of sql`...`.cursor(10))` */
+		/**
+		 * Rows in batches: `for await (const rows of sql`...`.cursor(10))`. Except in `sql.begin`, don't
+		 * await a query on the cursor's connection in the loop: it waits for the cursor to end.
+		 */
 		cursor(rows?: number): AsyncIterable<NonNullable<TRow[number]>[]>;
-		/** One row at a time; return a promise to wait, or `sql.CLOSE` to stop */
+		/**
+		 * One row at a time; return a promise to wait, or `sql.CLOSE` to stop. Except in `sql.begin`,
+		 * don't wait for a query on the cursor's connection: it waits for the cursor to end.
+		 */
 		cursor(
 			cb: (row: [NonNullable<TRow[number]>]) => unknown,
 		): Promise<ExecutionResult<TRow[number]>>;
-		/** Batches of rows; return a promise to wait, or `sql.CLOSE` to stop */
+		/**
+		 * Batches of rows; return a promise to wait, or `sql.CLOSE` to stop. Except in `sql.begin`,
+		 * don't wait for a query on the cursor's connection: it waits for the cursor to end.
+		 */
 		cursor(
 			rows: number,
 			cb: (rows: NonNullable<TRow[number]>[]) => unknown,

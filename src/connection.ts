@@ -149,7 +149,7 @@ type Copying = {
 type Cursor = {
 	/** The rows per Execute; 0 for all */
 	rows: number;
-	/** The portal's name, given as the exchange is written: "" (the unnamed portal) outside a transaction */
+	/** The portal's name, given as the exchange is written: "" (the unnamed portal) except on the lease of a sql.begin transaction */
 	portal: string;
 };
 
