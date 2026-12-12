@@ -413,6 +413,24 @@ class Stream {
 		});
 	}
 
+	#idle() {
+		return !this.#transaction && !this.#queue;
+	}
+
+	#status() {
+		if (this.#stopped || this.#stream.destroyed || !this.#stream.writable) {
+			return;
+		}
+
+		const x = Buffer.alloc(34);
+		x[0] = 0x72;
+		x.writeBigUInt64BE(this.#acked, 1);
+		x.writeBigUInt64BE(this.#acked, 9);
+		x.writeBigUInt64BE(this.#acked, 17);
+		x.writeBigInt64BE(BigInt(Date.now()) * 1000n - epoch, 25);
+		this.#stream.write(x);
+	}
+
 	#data(x: Buffer) {
 		if (x[0] === 0x77) {
 			this.#received = max(this.#received, x.readBigUInt64BE(9));
@@ -434,28 +452,18 @@ class Stream {
 		}
 	}
 
+	#tick() {
+		this.#timer = null;
+		if (this.#stopped) {
+			return;
+		}
+
+		this.#status();
+		this.#timer = this.#owner.timers.setTimeout(() => this.#tick(), status_interval);
+	}
+
 	#begin(x: Begin) {
 		this.#transaction = { lsn: x.lsn, time: x.time, xid: x.xid };
-	}
-
-	#commit(x: Commit) {
-		if (this.#began("a Commit")) {
-			this.#transaction = null;
-			this.#run(() => {
-				this.#owner.handled(x.lsn);
-				this.#confirm(x.end);
-			});
-		}
-	}
-
-	#change(row: postgres.Row | null, info: Change) {
-		const open = this.#began("a change");
-		if (open) {
-			info.lsn = lsn_to_string(open.lsn);
-			info.time = open.time;
-			info.xid = open.xid;
-			this.#run(() => this.#handle(row, info));
-		}
 	}
 
 	/**
@@ -468,6 +476,23 @@ class Stream {
 			this.#stream.destroy(new Error("The replication stream sent " + what + " before a Begin"));
 		}
 		return this.#transaction;
+	}
+
+	/** Resumes the stream once `at` (the `#queue`), and what queued behind it, have settled */
+	#drain(at: Promise<unknown>) {
+		at.then(() => {
+			if (this.#queue !== at) {
+				if (this.#queue) {
+					this.#drain(this.#queue);
+				}
+				return;
+			}
+
+			this.#queue = null;
+			if (!this.#stopped && !this.#failed) {
+				this.#stream.resume();
+			}
+		}, noop);
 	}
 
 	#run(fn: () => unknown) {
@@ -488,23 +513,6 @@ class Stream {
 		}
 	}
 
-	/** Resumes the stream once `at` (the `#queue`), and what queued behind it, have settled */
-	#drain(at: Promise<unknown>) {
-		at.then(() => {
-			if (this.#queue !== at) {
-				if (this.#queue) {
-					this.#drain(this.#queue);
-				}
-				return;
-			}
-
-			this.#queue = null;
-			if (!this.#stopped && !this.#failed) {
-				this.#stream.resume();
-			}
-		}, noop);
-	}
-
 	/** Confirms the transaction whose changes the subscribers have handled, up to `lsn`, the LSN of its end */
 	#confirm(lsn: bigint) {
 		this.#acked = max(this.#acked, lsn);
@@ -516,43 +524,29 @@ class Stream {
 		}
 	}
 
-	#handle(row: postgres.Row | null, info: Change) {
-		const path = info.relation.schema + "." + info.relation.table,
-			key =
-				row && info.relation.keys.length ? "=" + info.relation.keys.map((x) => row[x.name]) : "",
-			pending: Promise<unknown>[] = [];
-
-		this.#call(pending, "*", row, info);
-		this.#call(pending, "*:" + path, row, info);
-		if (key) {
-			this.#call(pending, "*:" + path + key, row, info);
-		}
-		this.#call(pending, info.command, row, info);
-		this.#call(pending, info.command + ":" + path, row, info);
-		if (key) {
-			this.#call(pending, info.command + ":" + path + key, row, info);
-		}
-		return pending.length ? Promise.all(pending) : null;
-	}
-
-	#call(pending: Promise<unknown>[], event: string, row: postgres.Row | null, info: Change) {
-		const fns = this.#owner.subscribers.get(event);
-		if (fns) {
-			fns.forEach((subscriber) => {
-				let result: unknown;
-				try {
-					// The change has the transaction's fields by now: it is a ReplicationEvent
-					result = subscriber.fn(row, info as postgres.ReplicationEvent, event);
-				} catch (error) {
-					return this.#fail(error, subscriber, event);
-				}
-				if (thenable(result)) {
-					pending.push(
-						Promise.resolve(result).catch((error) => this.#fail(error, subscriber, event)),
-					);
-				}
+	#commit(x: Commit) {
+		if (this.#began("a Commit")) {
+			this.#transaction = null;
+			this.#run(() => {
+				this.#owner.handled(x.lsn);
+				this.#confirm(x.end);
 			});
 		}
+	}
+
+	stop() {
+		if (this.#stopped) {
+			return;
+		}
+
+		this.#stopped = true;
+		if (this.#timer) {
+			this.#owner.timers.clearTimeout(this.#timer);
+		}
+		if (this.#soon) {
+			this.#owner.timers.clearImmediate(this.#soon);
+		}
+		this.#timer = this.#soon = null;
 	}
 
 	/**
@@ -586,32 +580,53 @@ class Stream {
 		this.#owner.close();
 	}
 
-	#idle() {
-		return !this.#transaction && !this.#queue;
+	#call(pending: Promise<unknown>[], event: string, row: postgres.Row | null, info: Change) {
+		const fns = this.#owner.subscribers.get(event);
+		if (fns) {
+			fns.forEach((subscriber) => {
+				let result: unknown;
+				try {
+					// The change has the transaction's fields by now: it is a ReplicationEvent
+					result = subscriber.fn(row, info as postgres.ReplicationEvent, event);
+				} catch (error) {
+					return this.#fail(error, subscriber, event);
+				}
+				if (thenable(result)) {
+					pending.push(
+						Promise.resolve(result).catch((error) => this.#fail(error, subscriber, event)),
+					);
+				}
+			});
+		}
 	}
 
-	#tick() {
-		this.#timer = null;
-		if (this.#stopped) {
-			return;
-		}
+	#handle(row: postgres.Row | null, info: Change) {
+		const path = info.relation.schema + "." + info.relation.table,
+			key =
+				row && info.relation.keys.length ? "=" + info.relation.keys.map((x) => row[x.name]) : "",
+			pending: Promise<unknown>[] = [];
 
-		this.#status();
-		this.#timer = this.#owner.timers.setTimeout(() => this.#tick(), status_interval);
+		this.#call(pending, "*", row, info);
+		this.#call(pending, "*:" + path, row, info);
+		if (key) {
+			this.#call(pending, "*:" + path + key, row, info);
+		}
+		this.#call(pending, info.command, row, info);
+		this.#call(pending, info.command + ":" + path, row, info);
+		if (key) {
+			this.#call(pending, info.command + ":" + path + key, row, info);
+		}
+		return pending.length ? Promise.all(pending) : null;
 	}
 
-	#status() {
-		if (this.#stopped || this.#stream.destroyed || !this.#stream.writable) {
-			return;
+	#change(row: postgres.Row | null, info: Change) {
+		const open = this.#began("a change");
+		if (open) {
+			info.lsn = lsn_to_string(open.lsn);
+			info.time = open.time;
+			info.xid = open.xid;
+			this.#run(() => this.#handle(row, info));
 		}
-
-		const x = Buffer.alloc(34);
-		x[0] = 0x72;
-		x.writeBigUInt64BE(this.#acked, 1);
-		x.writeBigUInt64BE(this.#acked, 9);
-		x.writeBigUInt64BE(this.#acked, 17);
-		x.writeBigInt64BE(BigInt(Date.now()) * 1000n - epoch, 25);
-		this.#stream.write(x);
 	}
 
 	async finish() {
@@ -635,21 +650,6 @@ class Stream {
 			slot: this.#owner.slot,
 			target: this.#owner.where,
 		});
-	}
-
-	stop() {
-		if (this.#stopped) {
-			return;
-		}
-
-		this.#stopped = true;
-		if (this.#timer) {
-			this.#owner.timers.clearTimeout(this.#timer);
-		}
-		if (this.#soon) {
-			this.#owner.timers.clearImmediate(this.#soon);
-		}
-		this.#timer = this.#soon = null;
 	}
 }
 
