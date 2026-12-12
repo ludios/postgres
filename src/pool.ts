@@ -1331,7 +1331,8 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 	 * process does not exit before end() or close() settles. (A connection with something in
 	 * flight or a lease holds the process already; a close that the pool starts by itself, such as
 	 * for `idle_timeout`, doesn't hold it, as nobody waits for it.)
-	 * @param c - a connection with nothing in flight and no lease
+	 * @param c - a connection without a lease; if it has something in flight, Connection.close()
+	 *   waits for that
 	 * @param why - "sql.end() called" or "sql.close() called", for the log line of the close
 	 * @returns the promise that Connection.close() returns, which resolves once `c` has closed
 	 */
@@ -1750,7 +1751,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 	/**
 	 * Closes every connection that is open now: one with a lease once the lease is released, any
 	 * other once nothing is in flight on it.
-	 * @returns a promise that resolves once those connections have closed
+	 * @returns a promise that resolves, with undefined, once those connections have closed
 	 */
 	async function close() {
 		used = false;
