@@ -455,6 +455,12 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 
 	function run(c: Pooled, job: Waiting & (QueryJob | DescribeJob)) {
 		started(job);
+		// A cancel() that came after the job left the queue, from code that ran meanwhile (such as a
+		// log sink of the queue's emptying), found the query in neither the queue nor a connection
+		if (job.q.cancelled) {
+			job.q.reject(query_error(Errors.canceled(), job.q, options.debug));
+			return;
+		}
 		hold(c);
 
 		if (job.kind === "describe") {

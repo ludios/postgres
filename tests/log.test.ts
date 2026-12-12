@@ -125,6 +125,35 @@ test("requests waiting for a connection for over a second are logged, and so is 
 	]);
 });
 
+test("A query canceled by a log sink as it leaves the pool's queue isn't sent", async () => {
+	const records = await log_records();
+	await using sql = postgres({ ...options, max: 1 });
+	await sql`create table handed_off (x int)`;
+	const held = await sql.reserve(),
+		first = sql`insert into handed_off values (1)`.execute();
+	await delay(1100);
+	const second = sql`insert into handed_off values (2)`.execute(),
+		code = second.then(
+			() => "ran",
+			(e) => e.code,
+		);
+	await until(() => sql.stats.waiting === 2);
+	// The line that the queue's emptying logs comes once `second` has left the queue, before the
+	// pool sends it
+	const push = records.push.bind(records);
+	records.push = (...xs) => {
+		if (xs.some((x) => x.message.join("").includes("empty again"))) {
+			void second.cancel();
+		}
+		return push(...xs);
+	};
+	held.release();
+	await first;
+	const [{ xs }] = await sql`select array_agg(x order by x) as xs from handed_off`;
+	await sql`drop table handed_off`;
+	expect([await code, xs]).toEqual(["57014", [1]]);
+});
+
 test("the LISTEN connection's close, and the channels listening again, are logged", async () => {
 	const records = await log_records();
 	await using sql = postgres(options);
