@@ -1955,6 +1955,25 @@ test("queue_timeout applies to transactions and reserves waiting for a connectio
 	expect(codes).toEqual(["QUEUE_TIMEOUT", "QUEUE_TIMEOUT"]);
 });
 
+test("queue_timeout ends a transaction whose callback awaits a query on the pool", async () => {
+	await using sql = postgres({ ...options, max: 1, queue_timeout: 0.2 });
+	const [{ pid }] = await sql`select pg_backend_pid() as pid`;
+	const code = await sql
+		.begin(async (tx) => {
+			await tx`select 1`;
+			// Waits for the only connection, which this transaction holds
+			await sql`select 1`;
+		})
+		.then(
+			() => "ran",
+			(e) => e.code,
+		);
+	// The pool reuses a released connection only if its transaction has ended, so the same backend
+	// answers only if the transaction was rolled back
+	const after = await sql`select pg_backend_pid() as pid`;
+	expect([code, after[0].pid]).toEqual(["QUEUE_TIMEOUT", pid]);
+});
+
 test("A query that waits less than queue_timeout runs", async () => {
 	await using sql = postgres({ ...options, max: 1, queue_timeout: 1 });
 	using reserved = await sql.reserve();
