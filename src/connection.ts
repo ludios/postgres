@@ -168,8 +168,9 @@ export type QueryExchange = UserBase &
 		/** For a retry: the entry of the exchange that is retried */
 		previous: Entry | null;
 		/**
-		 * Whether the exchange prepares the statement of `entry`: its Parse made the entry. Otherwise
-		 * the exchange uses an entry that another exchange made.
+		 * Whether the exchange prepares the statement of `entry`: register() sets this as it puts the
+		 * exchange's new entry in the cache. While it is false, `entry` is null (as for the unnamed
+		 * statement) or an entry that another exchange made.
 		 */
 		prepares: boolean;
 		/** The types of the parameters, from ParameterDescription */
@@ -1680,8 +1681,13 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	function ParseComplete() {
 		const x = answered("ParseComplete", answers.statement);
 		// The only Parse of an exchange that prepares a statement is the one of that statement
-		if (x.kind === "query" && x.prepares && x.entry !== null && x.entry.state === "parsing") {
-			x.entry.state = "ready";
+		if (x.kind === "query" && x.prepares) {
+			if (x.entry === null) {
+				throw new Error("Bug: an exchange that prepares a statement doesn't have an entry");
+			}
+			if (x.entry.state === "parsing") {
+				x.entry.state = "ready";
+			}
 		}
 	}
 
@@ -2086,7 +2092,8 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return;
 		}
 		const { entry } = x,
-			parsing = x.fresh !== null || (entry !== null && x.prepares && entry.state === "parsing");
+			// Whether the server may not have the statement that `x` prepares: no ParseComplete came
+			parsing = entry !== null && x.prepares && entry.state === "parsing";
 
 		if (error.code === "42P05" && x.statement.name && parsing) {
 			if (entry) {
@@ -2108,7 +2115,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return;
 		}
 
-		if (x.prepares && entry.state === "parsing") {
+		if (parsing) {
 			drop(entry);
 			settle_error(x, error);
 			return;
