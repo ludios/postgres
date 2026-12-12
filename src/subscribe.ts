@@ -431,27 +431,6 @@ class Stream {
 		this.#stream.write(x);
 	}
 
-	#data(x: Buffer) {
-		if (x[0] === 0x77) {
-			this.#received = max(this.#received, x.readBigUInt64BE(9));
-			parse(
-				x.subarray(25),
-				this.#relations,
-				this.#owner.parsers,
-				this.#handlers,
-				this.#owner.transform,
-			);
-		} else if (x[0] === 0x6b) {
-			this.#received = max(this.#received, x.readBigUInt64BE(1));
-			if (this.#idle()) {
-				this.#acked = max(this.#acked, this.#received);
-			}
-			if (x[17]) {
-				this.#status();
-			}
-		}
-	}
-
 	#tick() {
 		this.#timer = null;
 		if (this.#stopped) {
@@ -626,6 +605,27 @@ class Stream {
 			info.time = open.time;
 			info.xid = open.xid;
 			this.#run(() => this.#handle(row, info));
+		}
+	}
+
+	#data(x: Buffer) {
+		if (x[0] === 0x77) {
+			this.#received = max(this.#received, x.readBigUInt64BE(9));
+			parse(
+				x.subarray(25),
+				this.#relations,
+				this.#owner.parsers,
+				this.#handlers,
+				this.#owner.transform,
+			);
+		} else if (x[0] === 0x6b) {
+			this.#received = max(this.#received, x.readBigUInt64BE(1));
+			if (this.#idle()) {
+				this.#acked = max(this.#acked, this.#received);
+			}
+			if (x[17]) {
+				this.#status();
+			}
 		}
 	}
 
