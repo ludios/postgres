@@ -610,6 +610,47 @@ test("A query given .signal() is pipelined if the scheduler measured its stateme
 	]);
 });
 
+test("A query behind a waiting job that times out is placed at once, if a connection can take it", async () => {
+	await using sql = postgres({ ...options, max: 1, idle_timeout: null, queue_timeout: 0.15 });
+	const busy = sql`select pg_sleep(0.5)`.execute();
+	await delay(20);
+	// Waits for a connection that has nothing in flight
+	const reserving = sql.reserve().then(
+		(reserved) => reserved.release(),
+		(e) => e.code,
+	);
+	await delay(50);
+	const query = sql`select 1 as x`.then(
+		(x) => x[0].x,
+		(e) => e.code,
+	);
+	expect([await reserving, await query]).toEqual(["QUEUE_TIMEOUT", 1]);
+	await busy;
+});
+
+test("A query behind a waiting job that is canceled is placed at once, if a connection can take it", async () => {
+	await using sql = postgres({ ...options, max: 1, idle_timeout: null, queue_timeout: 0.15 });
+	const busy = sql`select pg_sleep(0.5)`.execute(),
+		cursor = sql`select 1 as c`;
+	await delay(20);
+	// A cursor waits for a connection that has nothing in flight
+	const read = cursor
+		.cursor(() => {})
+		.then(
+			() => "read",
+			(e) => e.code,
+		);
+	await delay(50);
+	const query = sql`select 1 as x`.then(
+		(x) => x[0].x,
+		(e) => e.code,
+	);
+	await delay(20);
+	void cursor.cancel();
+	expect([await read, await query]).toEqual(["57014", 1]);
+	await busy;
+});
+
 test("A cancel that reaches the server after its query has finished does not cancel the next query", async () => {
 	// Without an idle timeout, the next query has to run on the same connection
 	await using sql = postgres({ ...options, max: 1, idle_timeout: null });

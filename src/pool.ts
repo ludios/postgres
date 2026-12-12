@@ -435,6 +435,9 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 						"Waited more than " + options.queue_timeout + " seconds for a connection",
 					),
 				);
+				// The jobs that waited behind it, say behind a job that needs an idle connection, may
+				// go now
+				drain();
 			}
 		}, options.queue_timeout * 1000);
 		if (typeof job.timer.unref === "function") {
@@ -1557,6 +1560,8 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 		});
 		if (removed) {
 			q.reject(query_error(Errors.canceled(), q, options.debug));
+			// The jobs that waited behind it may go now
+			drain();
 			return Promise.resolve();
 		}
 
