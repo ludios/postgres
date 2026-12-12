@@ -1079,10 +1079,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		if (entry) {
 			learned(entry, x.statement, params, columns);
 		}
-		// The name that `x` parsed the statement under: its entry's, or else "" (the unnamed
-		// statement). `x.statement.name` is the name that the pool gives to the next Parse, and
-		// failed() on another connection may have changed it since `x` wrote its Parse.
-		run(x, entry ? entry.name : "", serialize(params, built, entry || {}));
+		run(x, name_of(x), serialize(params, built, entry || {}));
 	}
 
 	/**
@@ -1534,9 +1531,9 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			trace.query = x.text;
 			trace.statement = "";
 		} else {
-			const { statement } = x.kind === "step" ? x.origin : x;
-			trace.query = statement.text;
-			trace.statement = statement.name;
+			const origin = x.kind === "step" ? x.origin : x;
+			trace.query = origin.statement.text;
+			trace.statement = name_of(origin);
 		}
 		trace.parameters = options.debug ? x.query.parameters : undefined;
 		trace.connection = connection.id;
@@ -2665,6 +2662,17 @@ function usable(entry: Entry, statement: Statement): entry is Entry & { oids: nu
 }
 
 /**
+ * @param x - a query exchange that has been written
+ * @returns the name of the prepared statement that `x` uses on the server: its entry's, or ""
+ *   for the unnamed statement. `x.statement.name` is not it: that is the name that the pool gives
+ *   to the next named Parse, which failed() on any connection may change, and which an exchange
+ *   that runs the unnamed statement doesn't use.
+ */
+function name_of(x: QueryExchange) {
+	return x.entry ? x.entry.name : "";
+}
+
+/**
  * @param x - a query exchange that was written
  * @returns whether `x` prepares the statement of its entry, and a ParseComplete hasn't come for
  *   it: the server may not have the statement that `x` parsed
@@ -2750,9 +2758,10 @@ function statement_of(x: UserExchange, columns: Column[]): Described {
 		return { name: "", string: x.text, types: [], columns };
 	}
 	// A step's own exchange learns nothing of the statement: the cursor's did
-	const { statement, params, entry } = x.kind === "step" ? x.origin : x;
+	const origin = x.kind === "step" ? x.origin : x,
+		{ statement, params, entry } = origin;
 	return {
-		name: statement.name,
+		name: name_of(origin),
 		string: statement.text,
 		types: params || (entry && entry.oids) || [],
 		columns: x.columns || [],

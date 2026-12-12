@@ -737,6 +737,20 @@ test("A query pipelined behind one that prepares its statement doesn't run anoth
 	expect(results.map(([{ x }]) => x)).toEqual([1, 2, 3]);
 });
 
+test("A query written behind the Parse of its statement reports that it ran the unnamed statement", async () => {
+	await using sql = postgres({ ...options, max: 1, prepare: true });
+	const query = (value: number) => sql`select ${sql.typed(value, 23)} as x`,
+		results = await Promise.all([query(1), query(2), query(3)]),
+		[first, ...followers] = results.map((result) => result.statement.name),
+		later = await query(4);
+	expect([results.map(([{ x }]) => x), followers, later.statement.name, first.length > 0]).toEqual([
+		[1, 2, 3],
+		["", ""],
+		first,
+		true,
+	]);
+});
+
 test("Queries pipelined behind one whose Parse fails reject with the error of their own Parse", async () => {
 	await using sql = postgres({ ...options, max: 1, prepare: true });
 	const query = () => sql`select nonexistent`.catch((e) => e.code);
