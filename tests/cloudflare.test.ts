@@ -21,7 +21,8 @@ vi.mock("cloudflare:sockets", () => ({
 			readable,
 			writable,
 			opened: once(socket, "connect"),
-			closed: once(socket, "close"),
+			// Not once(), which rejects if the socket fails: nothing awaits this promise
+			closed: new Promise<void>((resolve) => socket.once("close", () => resolve())),
 			async close() {
 				socket.destroy();
 			},
@@ -59,12 +60,14 @@ test("The Workers entry point stops reading its socket while a COPY's reader is 
 			await sql`copy (select repeat('y', 1000) from generate_series(1, 20000)) to stdout`.readable();
 	// The reader starts late, so the stream fills, and the connection pauses the socket
 	await delay(100);
+	const read_early = opened.at(-1)!.bytesRead;
 	let bytes = 0;
 	for await (const chunk of readable) {
 		bytes += chunk.length;
 	}
 	await sql.end();
-	expect(bytes).toBe(20000 * 1001);
+	// Without the pause, the socket has read all of it by the time the reader starts
+	expect([bytes, read_early < bytes / 4]).toEqual([20000 * 1001, true]);
 });
 
 test("The Workers entry point goes on with a COPY once its socket has written what was pending", async () => {
