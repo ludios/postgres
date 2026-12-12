@@ -662,7 +662,7 @@ test("A query that waits for its statement's description binds the statement tha
 	expect([renamed, renamed_to, x]).toEqual([222, name + "_", 111]);
 });
 
-test("Two connections whose server both refuse a statement's name rename the statement once", async () => {
+test("A statement is renamed once when the servers of two connections both refuse its name", async () => {
 	await using sql = postgres({ ...options, max: 3, prepare: true });
 	using one = await sql.reserve();
 	using two = await sql.reserve();

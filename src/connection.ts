@@ -2053,10 +2053,10 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return;
 		}
 
-		// Whatever `x` settles with, and before unfence() lets other exchanges be written. An entry
-		// left in the cache would stay "parsing", so a later query of the statement would either
-		// throw STATEMENT_PENDING or bind a statement that `x` didn't prepare; or it would stay
-		// "ready", so a later query would bind a statement that the server doesn't have
+		// The entry is dropped whatever `x` settles with, and before unfence() lets other exchanges be
+		// written. An entry left in the cache would stay "parsing", so a later query of the statement
+		// would either throw STATEMENT_PENDING or bind a statement that `x` didn't prepare; or it
+		// would stay "ready", so a later query would bind a statement that the server doesn't have.
 		if (x.kind === "query" && (unparsed(x) || missed(x))) {
 			drop(x.entry);
 		}
@@ -2145,6 +2145,10 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return;
 		}
 
+		// A 26000 with a context is not taken for a missing statement (see missed()): a function
+		// raised it before BindComplete, as an immutable function of constants does while the server
+		// plans the statement, and running the query again would repeat what the function did that an
+		// error doesn't undo, such as advancing a sequence.
 		if (missed(x)) {
 			again_or_fail(
 				x,
@@ -2671,14 +2675,12 @@ function unparsed(x: QueryExchange): x is QueryExchange & { entry: Entry } {
 
 /**
  * @param x - a query exchange that the server has finished answering
- * @returns whether the server didn't find the statement of the entry that `x` bound: the answer
- *   was a 26000 before BindComplete, without a context (the `where` field), as the server's own
- *   error for a missing statement is. After BindComplete, the server has found the statement, so a
- *   26000 came from running the query (from a function that it calls, say). A 26000 with a context
- *   was raised in a function that ran before BindComplete, as an immutable function of constants
- *   does while the server plans the statement; running the query again would repeat what the
- *   function did that an error doesn't undo, such as advancing a sequence. (A function written in C
- *   can raise 26000 without a context, and is then taken for a missing statement.)
+ * @returns whether the error of `x` is taken to mean that the server doesn't have the statement of
+ *   the entry that `x` used: a 26000 that came before BindComplete and doesn't have a context (the
+ *   `where` field). The server's own error for a missing statement is such a one; a 26000 that a
+ *   function of a procedural language raises has a context. This is a guess, which is wrong for a
+ *   26000 without a context that a function written in C raises while the server plans the
+ *   statement, or that a `transform.column.from` throws.
  */
 function missed(x: QueryExchange): x is QueryExchange & { entry: Entry; error: Failure } {
 	return (
