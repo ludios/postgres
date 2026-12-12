@@ -220,10 +220,6 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 		queue_timeouts = new Throttle();
 
 	let opening = 0,
-		// The connection that the pool pipelines nothing onto, so that it has nothing in flight soon,
-		// for the first waiting job that needs a connection with nothing in flight and can't have one
-		// yet; null while no such job waits. next_job() sets it, and has_room() honors it.
-		kept: Pooled | null = null,
 		ending: Promise<void> | null = null,
 		// Resolves `ending`, once the pool has finished ending.
 		resolve_ending: (() => void) | null = null,
@@ -482,69 +478,21 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 		}
 	}
 
-	/**
-	 * Finds the first waiting job that can go now. A job that needs a connection with nothing in
-	 * flight (a lease, or a query that must run alone) waits for one without holding back the jobs
-	 * behind it that can be pipelined, but no other such job passes it, and `kept` is kept for it.
-	 *
-	 * @returns the job, with the connection to give it, or with null if every connection is in a
-	 *   COPY, which fails the job; or null, if no waiting job can go now
-	 */
-	function next_job(): { job: Job; c: Pooled | null } | null {
-		kept = null;
-		let blocked = false;
-		for (const job of waiting) {
-			if (blocked && !pipelined(job)) {
+	function drain() {
+		for (let job = waiting.peek(); job !== undefined; job = waiting.peek()) {
+			const c = pick(job);
+
+			if (!c && !copying(job)) {
+				break;
+			}
+
+			if (!c) {
+				waiting.remove((x) => x === job);
+				reject(job, Errors.generic("COPY_IN_PROGRESS", "You cannot execute queries during copy"));
 				continue;
 			}
-			const c = pick(job);
-			if (c) {
-				return { job, c };
-			}
-			if (copying(job)) {
-				return { job, c: null };
-			}
-			// The jobs behind a job that can be pipelined, but can't go now, can't go either
-			if (pipelined(job)) {
-				return null;
-			}
-			blocked = true;
-			kept = keepable();
-		}
-		return null;
-	}
-
-	/**
-	 * @returns the connection that the pool may give work to that should have nothing in flight
-	 *   soonest, by the scheduler's backlog, or by how many exchanges it has in flight without the
-	 *   scheduler; null if there is none
-	 */
-	function keepable() {
-		const t = now();
-		let best: Pooled | null = null,
-			least = Infinity;
-		for (const c of connections) {
-			const w = usable(c) ? (options.scheduler ? c.backlog(t) : c.inflight) : Infinity;
-			if (w < least) {
-				best = c;
-				least = w;
-			}
-		}
-		return best;
-	}
-
-	function drain() {
-		for (let found = next_job(); found !== null; found = next_job()) {
-			const { job, c } = found;
-			// A job that empties the queue is its head, and shift() says that it was served
-			if (waiting.peek() === job) {
-				waiting.shift();
-			} else {
-				waiting.remove((x) => x === job);
-			}
-			if (c === null) {
-				reject(job, Errors.generic("COPY_IN_PROGRESS", "You cannot execute queries during copy"));
-			} else if (job.kind === "lease") {
+			waiting.shift();
+			if (job.kind === "lease") {
 				grant(c, job);
 			} else {
 				run(c, job);
@@ -576,14 +524,13 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 
 	/**
 	 * Whether the pool may put one more query on connection `c`, behind the exchanges in flight:
-	 * `c` is usable(), has fewer than `max_inflight` exchanges in flight, and isn't `kept`. A job
-	 * that asks for a lease, and an exclusive job, need `c` to have nothing in flight instead (see
-	 * pick()).
+	 * `c` is usable() and has fewer than `max_inflight` exchanges in flight. A job that asks for a
+	 * lease, and an exclusive job, also need `c` to have nothing in flight (see pick()).
 	 *
 	 * @param c - One of `connections`, in any state.
 	 */
 	function has_room(c: Pooled) {
-		return c.inflight < max_inflight && usable(c) && c !== kept;
+		return c.inflight < max_inflight && usable(c);
 	}
 
 	function pick(job: Job) {
@@ -593,12 +540,13 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 		let best: Pooled | null = null;
 
 		for (const c of connections) {
-			if (c.inflight === 0 && usable(c)) {
+			const room = has_room(c);
+			if (room && c.inflight === 0) {
 				if (any || c.prepared.has(statement.name)) {
 					return c;
 				}
 				best = best && best.inflight === 0 ? best : c;
-			} else if (has_room(c) && pipelined(job) && (!best || c.inflight < best.inflight)) {
+			} else if (room && pipelined(job) && (!best || c.inflight < best.inflight)) {
 				best = c;
 			}
 		}
@@ -1104,8 +1052,6 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 	 * @param how - how the queue emptied
 	 */
 	function queue_emptied(how: Emptied) {
-		// No job waits for it anymore
-		kept = null;
 		if (congestion !== null && congestion.logged !== null) {
 			log.pool.info(
 				how === "served"
@@ -1757,7 +1703,10 @@ function plain(job: Job | undefined): job is Waiting & QueryJob {
 	return job !== undefined && job.kind === "query" && !job.exclusive && !lonely(job.q);
 }
 
-/** @returns whether `job` may go on a connection that has queries in flight: it is not a lease, and not exclusive */
+/**
+ * @returns whether `job` may go on a connection that has queries in flight: it is not a lease, not
+ *   exclusive, and not a query that must run alone (see lonely())
+ */
 function pipelined(job: Job) {
 	return job.kind === "describe" || plain(job);
 }
@@ -1826,15 +1775,6 @@ export function Queue<T>(onempty: (how: Emptied) => void = () => {}) {
 				onempty("taken");
 			}
 			return all;
-		},
-		/** Yields the elements in order; the queue must not change meanwhile */
-		*[Symbol.iterator]() {
-			for (let i = head; i < xs.length; i++) {
-				const x = xs[i];
-				if (x !== undefined) {
-					yield x;
-				}
-			}
 		},
 		remove(fn: (x: T) => boolean) {
 			for (let i = head; i < xs.length; i++) {

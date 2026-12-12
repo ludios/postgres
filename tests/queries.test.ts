@@ -571,40 +571,17 @@ test("A query given .signal() waits for what is in flight on its connection, so 
 	expect([code, count]).toEqual(["57014", 0]);
 });
 
-test("A query given .signal() waits in the pool's queue without holding back the queries that can be pipelined", async () => {
+test("A query given .signal() waits in the pool's queue for a connection with nothing in flight, where queue_timeout applies", async () => {
 	await using sql = postgres({ ...options, max: 2, idle_timeout: null, queue_timeout: 1 });
 	// Opens both connections
 	await Promise.all([sql`select pg_sleep(0.05)`, sql`select pg_sleep(0.05)`]);
 	const busy = [sql`select pg_sleep(2)`.execute(), sql`select pg_sleep(2)`.execute()];
 	await delay(50);
-	// Waits for a connection with nothing in flight, longer than queue_timeout
-	const signaled = sql`select 1 as signaled`.signal(new AbortController().signal).then(
-			() => "ran",
-			(e) => e.code,
-		),
-		plain = sql`select 1 as plain`.then(
-			(x) => x[0].plain,
-			(e) => e.code,
-		);
-	expect([await signaled, await plain]).toEqual(["QUEUE_TIMEOUT", 1]);
-	await Promise.all(busy);
-});
-
-test("A waiting reserve() doesn't hold back the queries that can be pipelined", async () => {
-	await using sql = postgres({ ...options, max: 2, idle_timeout: null, queue_timeout: 1 });
-	await Promise.all([sql`select pg_sleep(0.05)`, sql`select pg_sleep(0.05)`]);
-	const busy = [sql`select pg_sleep(2)`.execute(), sql`select pg_sleep(2)`.execute()];
-	await delay(50);
-	const reserving = sql.reserve().then(
-		(reserved) => reserved.release(),
+	const code = await sql`select 1 as signaled`.signal(new AbortController().signal).then(
+		() => "ran",
 		(e) => e.code,
 	);
-	await delay(10);
-	const plain = sql`select 1 as plain`.execute();
-	await delay(50);
-	// `connection` is internal: the connection that the pool gave the query, if it gave it one
-	const placed = !!(plain as any).connection;
-	expect([placed, await reserving, (await plain)[0].plain]).toEqual([true, "QUEUE_TIMEOUT", 1]);
+	expect(code).toBe("QUEUE_TIMEOUT");
 	await Promise.all(busy);
 });
 
@@ -684,6 +661,25 @@ test("A signal given to a query that waits for a connection makes it run alone",
 	await until_sleeping(pid);
 	controller.abort();
 	expect([await sleeping.catch((e) => e.code), (await after)[0].x]).toEqual(["57014", 2]);
+});
+
+test("A signal given to a query that waits for a connection keeps it waiting for one with nothing in flight", async () => {
+	await using sql = postgres({ ...options, max: 1, max_pipeline: 2, idle_timeout: null });
+	await sql`select 1`;
+	// Once `short` has ended, the connection has room for a query behind `long`
+	const short = sql`select pg_sleep(0.05)`.execute(),
+		long = sql`select pg_sleep(0.5)`.execute(),
+		// The connection has max_pipeline queries in flight, so this waits in the pool's queue
+		waiting = sql`select 1 as late`.execute();
+	await delay(10);
+	void waiting.signal(new AbortController().signal);
+	await short;
+	await delay(50);
+	// `connection` is internal: the connection that the pool gave the query, if it gave it one
+	const placed = !!(waiting as any).connection;
+	await long;
+	await waiting;
+	expect(placed).toBe(false);
 });
 
 test("A query given .signal() in a transaction runs alone, so that its signal can cancel it", async () => {
