@@ -5,7 +5,7 @@
 //
 // LIBRARY_ENTRY is the path of a version's module; without one, this repository's src/index.ts. To
 // compare with another revision, clone it and name its module (upstream's is src/index.js, and
-// needs no node_modules):
+// upstream's clone doesn't need the node_modules):
 //
 //	git clone --shared . /tmp/other && git -C /tmp/other checkout --detach REVISION
 //	ln -s "$PWD/node_modules" /tmp/other/node_modules
@@ -15,16 +15,18 @@
 // pool one after another, then another query on the transaction. So it keeps one connection while
 // it waits for another, and once every connection is leased to such a callback, none of them goes
 // on. The script starts a PostgreSQL server of its own, and runs each scenario on a pool of `max`
-// connections, all of them open and with nothing in flight when the scenario starts. Each line of
-// output is one scenario: whether its checkouts finished, hung or were rejected, how many
-// committed, how many backends were idle in a transaction at the end, and whether the pool
-// answered a query afterwards.
+// connections, all of them open and with nothing in flight when the scenario starts.
+//
+// The output has a line for each version, and under it a line for each scenario: whether its
+// checkouts finished, were rejected (and with which error codes), or had not all settled after
+// `hung_after` (HUNG); how many committed; how many of the pool's backends were idle in a
+// transaction then; and whether the pool answered a query within a second after that.
 //
 // QUEUE_TIMEOUT=SECONDS in the environment sets the pools' `queue_timeout`.
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import type { Sql } from "../types/index.js";
-import { delay } from "./common.ts";
 import { pg_vars, replace_pg_vars } from "./pg_env.ts";
 import { start_pg_tmp } from "./pg_tmp.ts";
 
@@ -34,32 +36,47 @@ type Library = typeof import("../types/index.js").default;
 /** A way to start checkouts, for one line of the output */
 type Scenario = {
 	name: string;
-	/** Starts the scenario's checkouts on `pool`, and returns once all of them have been started */
+	/**
+	 * Starts the scenario's checkouts with `checkouts`, whose pool is `pool`, and returns once it
+	 * has started the last one
+	 */
 	start: (checkouts: Checkouts, pool: Sql) => Promise<void>;
 };
 
 /** How many connections each pool has */
 const max = 20;
 
-/** The pools' `queue_timeout`, in seconds; 0 for no limit */
-const queue_timeout = Number(process.env.QUEUE_TIMEOUT || 0);
+/**
+ * @returns the pools' `queue_timeout`, in seconds, from QUEUE_TIMEOUT in the environment; 0 (also
+ *   when QUEUE_TIMEOUT isn't set) means that a wait for a connection isn't limited
+ * @throws {Error} unless it is 0 or from 1 to 60: a shorter timeout would reject the queries that
+ *   open a pool's connections before a scenario starts, and `hung_after` grows with it
+ */
+function read_queue_timeout() {
+	const seconds = Number(process.env.QUEUE_TIMEOUT || 0);
+	if (!(seconds === 0 || (seconds >= 1 && seconds <= 60))) {
+		throw new Error("QUEUE_TIMEOUT must be 0, or from 1 to 60: " + process.env.QUEUE_TIMEOUT);
+	}
+	return seconds;
+}
+
+const queue_timeout = read_queue_timeout();
 
 /**
- * Milliseconds after which a scenario whose checkouts have not all settled counts as hung. The
- * slowest scenario that finishes takes about 1 second, plus the waits that `queue_timeout` ends.
+ * Milliseconds, counted from when a scenario has started its last checkout, after which the
+ * scenario counts as hung unless every checkout has settled. The slowest scenario that finishes
+ * takes about 1 second, plus the waits that `queue_timeout` ends.
  */
 const hung_after = 4000 + 3000 * queue_timeout;
 
 /** The checkouts of one scenario on one pool */
 class Checkouts {
-	/** How many checkouts the scenario has started */
-	total = 0;
 	/** How many checkouts have committed */
 	committed = 0;
-	/** How many checkouts hold their lease and wait for their gate */
+	/** How many checkouts have reached their gate (each holds its lease from then on) */
 	at_gate = 0;
-	/** The promise of everything that the scenario started: each checkout, and each other query */
-	readonly started: Promise<unknown>[] = [];
+	/** One promise for each checkout started; a rejection of it is handled */
+	readonly started: Promise<void>[] = [];
 	readonly #pool: Sql;
 
 	/** @param pool - the pool that the checkouts lease from and make their pool queries on */
@@ -69,7 +86,8 @@ class Checkouts {
 
 	/**
 	 * Starts one checkout.
-	 * @param pool_queries - how many queries the callback makes on the pool, one after another
+	 * @param pool_queries - how many queries the callback makes on the pool, one after another,
+	 *   before the wait of `request_ms`
 	 * @param gate - if given, the callback waits for it (while it holds its lease) before its first
 	 *   pool query
 	 * @param request_ms - if not 0, the callback then waits this many milliseconds, as for an HTTP
@@ -77,7 +95,6 @@ class Checkouts {
 	 */
 	start(pool_queries: number, gate: Promise<void> | null = null, request_ms = 0) {
 		const pool = this.#pool;
-		this.total++;
 		const checkout = pool
 			.begin(async (tx) => {
 				await tx`select 1 as cart`;
@@ -97,6 +114,8 @@ class Checkouts {
 			.then(() => {
 				this.committed++;
 			});
+		// A checkout may be rejected (say with QUEUE_TIMEOUT) before run() looks at how it settled
+		checkout.catch(() => {});
 		this.started.push(checkout);
 	}
 }
@@ -119,6 +138,24 @@ async function within<T>(promise: Promise<T>, ms: number): Promise<T | undefined
 }
 
 /**
+ * @param results - how each checkout of a scenario settled
+ * @returns "finished" if every checkout committed; otherwise, how many checkouts were rejected
+ *   with each error code (or error, if it has no code)
+ */
+function summary(results: PromiseSettledResult<void>[]) {
+	const codes = new Map<string, number>();
+	for (const x of results) {
+		if (x.status === "rejected") {
+			const code = String(x.reason?.code ?? x.reason);
+			codes.set(code, (codes.get(code) ?? 0) + 1);
+		}
+	}
+	return codes.size === 0
+		? "finished"
+		: "rejected: " + [...codes].map(([code, n]) => n + " " + code).join(", ");
+}
+
+/**
  * @param n - how many checkouts
  * @returns a scenario that starts `n` checkouts at once, each with 2 pool queries
  */
@@ -135,8 +172,9 @@ function at_once(n: number): Scenario {
 
 /**
  * @param n - how many checkouts
- * @returns a scenario that starts a checkout every 10 ms, each with 2 pool queries, a wait of
- *   300 ms and a third pool query, so that the checkouts overlap in their waits
+ * @returns a scenario that starts a checkout, waits 10 ms, and so on; each checkout makes 2 pool
+ *   queries, waits 300 ms and makes a third pool query, so that the checkouts overlap in their
+ *   waits (unless timers run very late)
  */
 function overlapping(n: number): Scenario {
 	return {
@@ -153,32 +191,41 @@ function overlapping(n: number): Scenario {
 /**
  * @param pool_queries - how many pool queries each checkout makes
  * @param sleeps - how many seconds each of the 2 ordinary queries sleeps, in the order sent
- * @returns a scenario in which `max - 2` checkouts hold leases, 2 ordinary queries occupy the other
- *   connections, 2 more checkouts ask for leases, and then the first checkouts make their pool
- *   queries. A pool that grants the 2 waiting leases before it places those pool queries ends with
- *   every connection leased.
+ * @returns a scenario in which `max - 2` checkouts hold leases, 2 ordinary queries are sent (which
+ *   a pool puts on the other 2 connections), 2 more checkouts ask for leases, and then the first
+ *   checkouts make their pool queries, while both ordinary queries still sleep. A pool that grants
+ *   the 2 waiting leases before it places those pool queries ends with every connection leased.
  */
 function late_leases(pool_queries: number, sleeps: [number, number]): Scenario {
 	return {
 		name: `${max - 2} leased + 2 late; pool queries: ${pool_queries}; sleeps: ${sleeps.join(" s, ")} s`,
 		start: async (checkouts, pool) => {
-			let open = () => {};
-			const gate = new Promise<void>((resolve) => {
-				open = resolve;
-			});
+			const { promise: gate, resolve: open } = Promise.withResolvers<void>();
 			for (let i = 0; i < max - 2; i++) {
 				checkouts.start(pool_queries, gate);
 			}
 			while (checkouts.at_gate < max - 2) {
 				await delay(5);
 			}
+
+			const sent = performance.now();
 			for (const seconds of sleeps) {
-				checkouts.started.push(pool`select pg_sleep(${seconds}::float8)`.execute());
+				// It is rejected if run() destroys the pool while it still sleeps
+				pool`select pg_sleep(${seconds}::float8)`.catch(() => {});
 			}
 			await delay(20);
 			checkouts.start(pool_queries);
 			checkouts.start(pool_queries);
 			await delay(20);
+			const elapsed = performance.now() - sent;
+			if (elapsed >= Math.min(...sleeps) * 1000) {
+				throw new Error(
+					"The gate would open " +
+						Math.round(elapsed) +
+						" ms after the sleeps were sent, when the shorter sleep may have ended: " +
+						"this machine is too busy for the scenario",
+				);
+			}
 			open();
 		},
 	};
@@ -202,7 +249,7 @@ const scenarios = [
  * @param library - the version
  * @param scenario - the scenario
  * @param observer - a pool of 1 connection to the same server, for looking at the backends
- * @param app - an `application_name` that no other pool's backends have had
+ * @param app - an `application_name` that the backends of the earlier pools did not have
  * @returns the scenario's line of output
  */
 async function run(library: Library, scenario: Scenario, observer: Sql, app: string) {
@@ -218,12 +265,7 @@ async function run(library: Library, scenario: Scenario, observer: Sql, app: str
 
 		const checkouts = new Checkouts(pool);
 		await scenario.start(checkouts, pool);
-		const settled = Promise.allSettled(checkouts.started).then((results) => {
-			const rejected = results.filter((x) => x.status === "rejected");
-			return rejected.length === 0
-				? "finished"
-				: rejected.length + " rejected (" + (rejected[0].reason.code || rejected[0].reason) + ")";
-		});
+		const settled = Promise.allSettled(checkouts.started).then(summary);
 		const outcome = (await within(settled, hung_after)) ?? "HUNG";
 		const [{ in_transaction }] = await observer<{ in_transaction: number }[]>`
 			select count(*)::int as in_transaction from pg_stat_activity
@@ -241,7 +283,7 @@ async function run(library: Library, scenario: Scenario, observer: Sql, app: str
 			" committed " +
 			checkouts.committed +
 			"/" +
-			checkouts.total +
+			checkouts.started.length +
 			"; idle in transaction " +
 			in_transaction +
 			"; a query afterwards: " +
@@ -253,24 +295,36 @@ async function run(library: Library, scenario: Scenario, observer: Sql, app: str
 }
 
 /**
+ * @param entry - the path of a version's module
+ * @returns the version: the module's default export
+ */
+async function load(entry: string): Promise<Library> {
+	const module = await import(pathToFileURL(path.resolve(entry)).href);
+	return module.default;
+}
+
+/**
  * Runs every scenario on every version named on the command line (or on this repository's), and
  * prints their lines.
  */
 async function main() {
-	const given = process.argv.slice(2),
-		entries = given.length ? given : [path.join(import.meta.dirname, "../src/index.ts")];
+	const own = path.join(import.meta.dirname, "../src/index.ts"),
+		given = process.argv.slice(2),
+		entries = given.length ? given : [own];
 
 	const { port } = await start_pg_tmp();
 	replace_pg_vars(pg_vars(port));
+	const postgres = await load(own);
 	// Its connection also keeps the server running between the scenarios
-	const observer = (await import("../src/index.ts")).default({ max: 1 });
+	const observer = postgres({ max: 1 });
 	try {
 		let runs = 0;
 		for (const entry of entries) {
-			const library: Library = (await import(pathToFileURL(path.resolve(entry)).href)).default;
-			console.log(entry + (queue_timeout ? ", queue_timeout " + queue_timeout + " s" : ""));
+			const library = await load(entry);
+			console.log(entry + (queue_timeout ? ", QUEUE_TIMEOUT=" + queue_timeout : ""));
 			for (const scenario of scenarios) {
-				console.log("  " + (await run(library, scenario, observer, "deadlock-" + runs++)));
+				const line = await run(library, scenario, observer, "deadlock-" + runs++);
+				console.log("  " + line);
 			}
 		}
 	} finally {
