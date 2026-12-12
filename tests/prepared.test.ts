@@ -620,9 +620,10 @@ test("A prepared query whose execution raises 26000 runs once (#1377)", async ()
 });
 
 test("A prepared query whose planning raises 26000 runs once", async () => {
-	await using sql = postgres({ ...options, max: 1 });
+	await using sql = postgres({ ...options, max: 1, prepare: true });
 	await sql`create temp sequence calls`;
-	// The server runs an immutable function of constants as it plans the statement, for the Bind
+	// The server runs an immutable function of constants as it plans the statement, for the Bind.
+	// This one is declared immutable, though it advances a sequence, to count how often it runs.
 	await sql`
 		create function pg_temp.f() returns int language plpgsql immutable as $$
 		begin
@@ -632,8 +633,8 @@ test("A prepared query whose planning raises 26000 runs once", async () => {
 		$$
 	`;
 	const error = await sql`select pg_temp.f()`.catch((e) => e);
-	const [{ x }] = await sql`select last_value::int as x from calls`;
-	expect([error.code, typeof error.where, x]).toEqual(["26000", "string", 1]);
+	const [{ x, is_called }] = await sql`select last_value::int as x, is_called from calls`;
+	expect([error.code, typeof error.where, x, is_called]).toEqual(["26000", "string", 1, true]);
 });
 
 test("A query that waits for its statement's description binds the statement that it parsed, though another connection renamed the statement meanwhile", async () => {

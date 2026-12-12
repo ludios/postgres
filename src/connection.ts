@@ -2137,10 +2137,13 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return;
 		}
 
-		// The server didn't find the statement that `x` bound: its error for that has no context (the
-		// `where` field). A 26000 with a context was raised by a function that ran while the server
-		// planned the statement, as an immutable function of constants does; running the query again
+		// A 26000 that doesn't have a context (the `where` field) is taken to mean that the server
+		// didn't find the statement that `x` bound: the server's error for that doesn't have one. A
+		// 26000 with a context was raised in a function that ran before BindComplete, as an immutable
+		// function of constants does while the server plans the statement; running the query again
 		// would repeat what the function did that an error doesn't undo, such as advancing a sequence.
+		// (A function written in C can raise 26000 without a context, and is then taken for a missing
+		// statement.)
 		if (error.code === "26000" && !error.where) {
 			drop(entry);
 			again_or_fail(
