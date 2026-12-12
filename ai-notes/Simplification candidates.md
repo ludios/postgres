@@ -33,10 +33,11 @@ Six features each add a rule for "may something be written behind this exchange?
 - c50c5ec2e7e8 repaired two regressions of 197912fd5f75 that its review found (a falsy connection error, a NaN backoff): a refactor of state here needs the reviews before the next one builds on it.
 - 74f45e4b37bf, 41eec590e851: the docs about cursors.
 - a82ba8ec6234: `recover()` does all the cache work for a query that the server answered with an error, and says whether the query runs again; `failed()` and `again_or_fail()` are gone.
+- The closures that kept state are classes, which the design review had filed under "Not worth doing" for Connection: see "Closures that became classes.md". The variables that the entries above and below name are `#private` fields now.
 - 84a6b61b3474: `usable()` accepts only a described entry, so `BindComplete()` only sets `bound`, and a query never binds a name whose ParseComplete hasn't come.
 
 ## Not worth doing
 
 - One enum for what a query exchange does with a description (`describing`, `learn`, `verify`): fail() would need a special case for `learn`, and `described` must stay as a phase, because a serial socket holds later queries until the described exchange is done.
 - One state for the connection's close: a destroy() after Terminate was sent, with nothing in flight, still counts as an orderly close, so `destroyed` and `terminated` are separate facts.
-- Merging pool.ts and connection.ts; one queue for `waiting`, `pending` and `sent`; a class per exchange kind; the whole connection as one state machine; turning the Connection closure into a class of the same size; one cursor mechanism (a pooled cursor would need a transaction of its own, and the server keeps a named portal until the transaction ends unless the client closes it); logical replication as a separate package (COPY BOTH and its walsender rules would stay in the connection).
+- Merging pool.ts and connection.ts; one queue for `waiting`, `pending` and `sent`; a class per exchange kind; the whole connection as one state machine; one cursor mechanism (a pooled cursor would need a transaction of its own, and the server keeps a named portal until the transaction ends unless the client closes it); logical replication as a separate package (COPY BOTH and its walsender rules would stay in the connection).
