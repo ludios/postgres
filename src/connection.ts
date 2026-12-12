@@ -2036,8 +2036,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	/**
 	 * Settles exchange `x`, which the server has finished answering (or which wrote nothing, or whose
 	 * connection closed). Its query, or the caller of a describe, gets `x.own` if `x` has one, or
-	 * else what failed() makes of `x.error`, or else the result. Before that, the cache forgets the
-	 * statement that `x` failed to prepare, or that the server didn't find when `x` bound it.
+	 * else `x.error`, or else the result; unless recover() runs the query again.
 	 */
 	function settle(x: Exchange) {
 		if (x.kind === "internal") {
@@ -2054,12 +2053,11 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return;
 		}
 
-		// The entry is dropped whatever `x` settles with, and before unfence() lets other exchanges be
-		// written. An entry left in the cache would stay "parsing", so a later query of the statement
-		// would either throw STATEMENT_PENDING or parse the unnamed statement, every time; or it
-		// would stay "ready", so a later query would bind a statement that the server doesn't have.
-		if (x.kind === "query" && (unparsed(x) || missed(x))) {
-			drop(x.entry);
+		// The cache is put right whatever `x` settles with, and before unfence() lets other exchanges
+		// be written, which would use it. A query that runs again doesn't have a cursor or an error
+		// of its own, so nothing below is for it.
+		if (x.kind === "query" && x.error && recover(x, x.error)) {
+			return;
 		}
 		const { query } = x,
 			origin = cursor_of(x),
@@ -2074,7 +2072,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		}
 
 		if (x.error) {
-			failed(x, x.error);
+			settle_error(x, x.error);
 			return;
 		}
 
@@ -2103,47 +2101,40 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	}
 
 	/**
-	 * Fails exchange `x` with `error`, the server's; or runs a query again, for an error that a stale
-	 * cache entry caused. settle(), the caller, has already dropped the entry of a statement that
-	 * `x` failed to prepare, or that the server didn't find.
+	 * Makes the cache, and the pool's name for the statement, fit `error`, the server's answer to
+	 * query exchange `x`; and runs `x` again if the error may come from the cached statement, and
+	 * not from the query, and `x` can be run again (see retryable()).
+	 * @returns whether `x` runs again; if it doesn't, the caller rejects its query
 	 */
-	function failed(x: UserExchange | LocalExchange, error: Failure) {
-		if (x.kind !== "query") {
-			settle_error(x, error);
-			return;
-		}
+	function recover(x: QueryExchange, error: Failure) {
 		const { entry } = x;
+		if (!entry) {
+			return false;
+		}
 
+		// An entry left in the cache would stay "parsing", so a later query of the statement would
+		// either throw STATEMENT_PENDING or parse the unnamed statement, every time
 		if (unparsed(x)) {
+			drop(entry);
 			if (error.code !== "42P05") {
-				settle_error(x, error);
-				return;
+				return false;
 			}
 			// The server refused the name that `x` parsed, its entry's. The pool's name for the
 			// statement is another one already, if a connection that also got 42P05 has renamed it.
-			const { name } = x.entry;
-			if (x.statement.name === name) {
+			if (x.statement.name === entry.name) {
 				x.statement.name += "_";
 			}
-			again_or_fail(
+			return again_warned(
 				x,
-				error,
+				entry,
 				"prepared statement {name} already exists on connection {id} to {target}; retrying the query, and preparing its statement under another name from now on (behind a pooler that shares server connections, set prepare: false)",
-				name,
 			);
-			return;
-		}
-
-		if (!entry) {
-			settle_error(x, error);
-			return;
 		}
 
 		// After BindComplete, the server found the statement, so the error came from running the
 		// query, a 26000 too (from a function that the query calls, say), and it must not run again
 		if (x.bound) {
-			settle_error(x, error);
-			return;
+			return false;
 		}
 
 		// A 26000 with a context is not taken for a missing statement (see missed()): a function
@@ -2151,41 +2142,42 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		// plans the statement, and running the query again would repeat what the function did that an
 		// error doesn't undo, such as advancing a sequence.
 		if (missed(x)) {
-			again_or_fail(
+			drop(entry);
+			return again_warned(
 				x,
-				error,
+				entry,
 				"prepared statement {name} no longer exists on connection {id} to {target}; retrying the query with a new one",
-				entry.name,
 			);
-			return;
 		}
 
-		if (retryable(x)) {
-			log.connection.debug(
-				"re-describing statement {name} on connection {id} to {target} to decide whether to retry the query: {reason}",
-				{ name: entry.name, id: connection.id, target: where, reason: reason(error), error },
-			);
-			again(x, error);
-			return;
+		// Any other error before BindComplete may mean that the statement no longer fits what the
+		// server has now. A query that runs again finds out, from a new description (see
+		// bind_described()); for one that doesn't, the statement is taken to be stale.
+		if (!retryable(x)) {
+			stale(entry);
+			return false;
 		}
-
-		stale(entry);
-		settle_error(x, error);
+		log.connection.debug(
+			"re-describing statement {name} on connection {id} to {target} to decide whether to retry the query: {reason}",
+			{ name: entry.name, id: connection.id, target: where, reason: reason(error), error },
+		);
+		again(x, error);
+		return true;
 	}
 
 	/**
-	 * Runs `x` again if it can be run again (see `retryable`), and logs `template` then; otherwise
-	 * fails it with `error`.
-	 * @param template - the line, with `{name}` for `name`, `{id}` and `{target}`
-	 * @param name - the name of the prepared statement that the server refused
+	 * Runs `x` again if it can be run again (see retryable()), and logs `template` then.
+	 * @param entry - the entry of the prepared statement that the server refused or didn't find
+	 * @param template - the line, with `{name}` for the entry's name, `{id}` and `{target}`
+	 * @returns whether `x` runs again
 	 */
-	function again_or_fail(x: QueryExchange, error: Failure, template: string, name: string) {
-		if (retryable(x)) {
-			log.connection.warn(template, { name, id: connection.id, target: where });
-			again(x, null);
-		} else {
-			settle_error(x, error);
+	function again_warned(x: QueryExchange, entry: Entry, template: string) {
+		if (!retryable(x)) {
+			return false;
 		}
+		log.connection.warn(template, { name: entry.name, id: connection.id, target: where });
+		again(x, null);
+		return true;
 	}
 
 	function stale(entry: Entry) {
@@ -2194,8 +2186,14 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		}
 	}
 
+	/**
+	 * @returns whether query exchange `x`, which the server has answered with an error, can be run
+	 *   again: nothing of it has reached its caller, it doesn't have an error of its own, and a new
+	 *   exchange would run where `x` ran, in the order that its caller expects
+	 */
 	function retryable(x: QueryExchange) {
 		return (
+			!x.own &&
 			!x.retried &&
 			!x.stopped &&
 			!x.query.cancelled &&
@@ -2679,7 +2677,7 @@ function usable(
  * @param x - a query exchange that has been written
  * @returns the name of the prepared statement that `x` uses on the server: its entry's, or ""
  *   for the unnamed statement. `x.statement.name` is not it: that is the name that the pool gives
- *   to the next named Parse, which failed() on any connection may change, and which an exchange
+ *   to the next named Parse, which recover() on any connection may change, and which an exchange
  *   that runs the unnamed statement doesn't use.
  */
 function name_of(x: QueryExchange) {

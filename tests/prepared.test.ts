@@ -758,3 +758,54 @@ test("Queries pipelined behind one whose Parse fails reject with the error of th
 		Array.from({ length: 4 }, () => "42703"),
 	);
 });
+
+test("A statement whose name the server refused is renamed, though its query was rejected for another reason", async () => {
+	await using sql = postgres({ ...options, max: 2, prepare: true });
+	// Holds one of the two connections, so that every query of `sql` below runs on the other
+	using held = await sql.reserve();
+	const query = (sql: ISql) => sql`select ${1}::int as x`,
+		code = (x: PromiseLike<unknown>) =>
+			x.then(
+				() => "ok",
+				(e) => e.code,
+			),
+		{ name } = (await query(held)).statement;
+	await sql.unsafe('prepare "' + name + '" as select 0');
+	// The line comment hides the transaction's start from the pool, which would otherwise run that
+	// query alone. The server answers the Parse of the query behind it with 42P05.
+	const before = await Promise.all([
+		code(sql.unsafe("start -- hidden\ntransaction")),
+		code(query(sql)),
+	]);
+	// A query in a transaction isn't run again after a 42P05, so it must parse another name
+	expect([before, await code(sql.begin((sql) => query(sql)))]).toEqual([
+		["UNSAFE_TRANSACTION", "UNSAFE_TRANSACTION"],
+		"ok",
+	]);
+});
+
+test("A statement whose result type changed is prepared again when used, though the query that found out was rejected for another reason", async () => {
+	await using sql = postgres({ ...options, max: 2, prepare: true });
+	// Holds one of the two connections, so that every query below runs on the other
+	using _held = await sql.reserve();
+	const query = (sql: ISql) => sql`select a from test`,
+		code = (x: PromiseLike<unknown>) =>
+			x.then(
+				() => "ok",
+				(e) => e.code,
+			);
+	await sql`create table test (a int)`;
+	await query(sql);
+	await sql`alter table test alter column a type text`;
+	// The line comment hides the transaction's start from the pool, which would otherwise run that
+	// query alone. The server answers the Bind of the query behind it with 0A000.
+	const before = await Promise.all([
+		code(sql.unsafe("start -- hidden\ntransaction")),
+		code(query(sql)),
+	]);
+	// A query in a transaction isn't run again after an 0A000, so it must not bind the old statement
+	expect([before, await code(sql.begin((sql) => query(sql)))]).toEqual([
+		["UNSAFE_TRANSACTION", "UNSAFE_TRANSACTION"],
+		"ok",
+	]);
+});
