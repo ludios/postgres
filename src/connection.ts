@@ -2137,7 +2137,11 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return;
 		}
 
-		if (error.code === "26000") {
+		// The server didn't find the statement that `x` bound: its error for that has no context (the
+		// `where` field). A 26000 with a context was raised by a function that ran while the server
+		// planned the statement, as an immutable function of constants does; running the query again
+		// would repeat what the function did that an error doesn't undo, such as advancing a sequence.
+		if (error.code === "26000" && !error.where) {
 			drop(entry);
 			again_or_fail(
 				x,

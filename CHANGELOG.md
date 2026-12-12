@@ -132,7 +132,7 @@ The open issues and pull requests were triaged into 33 correctness bugs, each wi
   - A query canceled while the server describes its parameters is not run (#1347).
   - A number for a `timestamptz`, `timestamp` or `date` parameter is milliseconds since 1970, as in v3 (#1324).
   - `bytea` values in the escape format (`bytea_output = 'escape'`) are read (#1382).
-  - A prepared query whose execution raises `26000` runs once; it was prepared and run again (#1377).
+  - A prepared query whose planning or execution raises `26000` runs once; it was prepared and run again (#1377).
   - In a simple query of several statements, a command after a `select` has no columns (#1321).
   - An insert helper after a quoted schema and an unquoted table, ``insert into ${ sql('s') }.t ${ sql(row) }``, builds the insert (#1304).
   - `unlisten()` resolves while the listener connection is being opened again, instead of rejecting with that attempt's error (#1359).
