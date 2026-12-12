@@ -809,3 +809,25 @@ test("A statement whose result type changed is prepared again when used, though 
 		"ok",
 	]);
 });
+
+test("A statement whose first query was refused, because a serializer threw, is not prepared again", async () => {
+	await using sql = postgres({ ...options, max: 1, prepare: true });
+	using reserved = await sql.reserve();
+	// The types don't take a plain object as a parameter
+	const query = (value: number | object) => reserved`select ${value as number}::json as x`,
+		prepared = () =>
+			reserved.unsafe(
+				"select prepare_time from pg_prepared_statements where statement = 'select $1::json as x'",
+			),
+		unserializable = {
+			toJSON() {
+				throw new Error("unserializable");
+			},
+		};
+	// The server has described the statement when the serializer of `json` throws
+	const error = await query(unserializable).catch((e) => e),
+		before = await prepared();
+	await query(1);
+	const after = await prepared();
+	expect([error.message, before.length, after]).toEqual(["unserializable", 1, before]);
+});

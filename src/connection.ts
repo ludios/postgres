@@ -2152,9 +2152,13 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 
 		// Any other error before BindComplete may mean that the statement no longer fits what the
 		// server has now. A query that runs again finds out, from a new description (see
-		// bind_described()); for one that doesn't, the statement is taken to be stale.
+		// bind_described()); for one that doesn't, the statement is taken to be stale. Unless `x`
+		// prepared the statement itself: then the server described it for `x`, and the error may
+		// not even answer a Bind (see described(), which may write a refused query instead).
 		if (!retryable(x)) {
-			stale(entry);
+			if (!x.prepares) {
+				stale(entry);
+			}
 			return false;
 		}
 		log.connection.debug(
