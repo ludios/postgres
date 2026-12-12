@@ -841,14 +841,22 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	function extended(x: QueryExchange) {
 		const { query, statement } = x,
 			{ built } = query.wire,
-			name = statement.name,
-			current = name ? prepared.get(name) : null;
+			cached = statement.name ? prepared.get(statement.name) : null,
+			// Whether another exchange has written the Parse of the statement's name, and its
+			// ParseComplete hasn't come. The server may refuse that Parse, and then has another
+			// statement under the name, or none. So `x` doesn't use the name: it parses the unnamed
+			// statement, and leaves the entry alone.
+			parsing = !!cached && cached.state === "parsing",
+			name = parsing ? "" : statement.name,
+			current = parsing ? null : cached;
 
 		if (x.cursor) {
 			x.cursor.portal = transaction() ? "c" + portals++ : "";
 		}
 
-		if (current && current.state === "parsing" && current.oids === null) {
+		// The connection writes nothing behind an exchange that waits for its statement's
+		// description (see holds()), so this would be a bug
+		if (parsing && cached.oids === null) {
 			throw Errors.generic(
 				"STATEMENT_PENDING",
 				"A statement was used before its description arrived",
@@ -1695,12 +1703,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	}
 
 	function BindComplete() {
-		const x = answered("BindComplete", answers.bind);
-		x.bound = true;
-		if (!x.columns && x.entry) {
-			x.columns = x.entry.columns;
-			x.result.columns = x.columns;
-		}
+		answered("BindComplete", answers.bind).bound = true;
 	}
 
 	function ParameterDescription(x: Buffer, start: number) {
@@ -2055,7 +2058,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 
 		// The entry is dropped whatever `x` settles with, and before unfence() lets other exchanges be
 		// written. An entry left in the cache would stay "parsing", so a later query of the statement
-		// would either throw STATEMENT_PENDING or bind a statement that `x` didn't prepare; or it
+		// would either throw STATEMENT_PENDING or parse the unnamed statement, every time; or it
 		// would stay "ready", so a later query would bind a statement that the server doesn't have.
 		if (x.kind === "query" && (unparsed(x) || missed(x))) {
 			drop(x.entry);
@@ -2658,10 +2661,7 @@ function cost(x: QueryExchange | SimpleExchange) {
 
 /** @returns whether the cached `entry` can run `statement` as it is: described, and of the statement's shape */
 function usable(entry: Entry, statement: Statement): entry is Entry & { oids: number[] } {
-	return (
-		entry.oids !== null &&
-		(entry.state === "parsing" || (entry.state === "ready" && entry.version === statement.version))
-	);
+	return entry.oids !== null && entry.state === "ready" && entry.version === statement.version;
 }
 
 /**

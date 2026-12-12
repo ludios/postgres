@@ -724,3 +724,23 @@ test("A statement that the server lost is prepared again when used, though the q
 		"ok",
 	]);
 });
+
+test("A query pipelined behind one that prepares its statement doesn't run another statement that the server has under the name", async () => {
+	await using sql = postgres({ ...options, max: 2, prepare: true });
+	// Holds one of the two connections, so that every query of `sql` below runs on the other
+	using held = await sql.reserve();
+	const query = (sql: ISql, value: number) => sql`select ${sql.typed(value, 23)} as x`,
+		{ name } = (await query(held, 0)).statement;
+	// What a query would run if it bound `name` before the Parse of `name` succeeded
+	await sql.unsafe('prepare "' + name + '" (int) as select $1 + 888 as x');
+	const results = await Promise.all([query(sql, 1), query(sql, 2), query(sql, 3)]);
+	expect(results.map(([{ x }]) => x)).toEqual([1, 2, 3]);
+});
+
+test("Queries pipelined behind one whose Parse fails reject with the error of their own Parse", async () => {
+	await using sql = postgres({ ...options, max: 1, prepare: true });
+	const query = () => sql`select nonexistent`.catch((e) => e.code);
+	expect(await Promise.all([query(), query(), query(), query()])).toEqual(
+		Array.from({ length: 4 }, () => "42703"),
+	);
+});
