@@ -19,7 +19,8 @@ On aclank (Node 26, medians of 8 interleaved runs), decefba06218 against the tre
 - `Postgres()` in src/index.ts: it returns `sql`, which is called as a tagged template, and its inner functions close over constants only.
 - The Lease that `Pool.#grant()` makes: a class would need the pool's private methods.
 - `attempt()` and `cancel()` in src/startup.ts, `largeObject()`, and the exchange constructors in src/connection.ts (plain records).
-- The order of the methods: each class keeps the order that the functions had, so a helper is often below its callers. Reviews read AGENTS.md's "the main function goes at the end" as a rule for methods too; the user has not decided.
+
+The methods of each class were reordered later: see "Order of the members in a class.md".
 
 ## What the work found
 
