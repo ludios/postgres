@@ -844,8 +844,8 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			cached = statement.name ? prepared.get(statement.name) : null,
 			// Whether another exchange has written the Parse of the statement's name, and its
 			// ParseComplete hasn't come. The server may refuse that Parse, and then has another
-			// statement under the name, or none. So `x` doesn't use the name: it parses the unnamed
-			// statement, and leaves the entry alone.
+			// statement under the name, or doesn't have one. So `x` doesn't use the name: it parses the
+			// unnamed statement, and leaves the entry alone.
 			parsing = !!cached && cached.state === "parsing",
 			name = parsing ? "" : statement.name,
 			current = parsing ? null : cached;
@@ -854,8 +854,9 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			x.cursor.portal = transaction() ? "c" + portals++ : "";
 		}
 
-		// The connection writes nothing behind an exchange that waits for its statement's
-		// description (see holds()), so this would be a bug
+		// An entry without parameter types belongs to an exchange that waits for its statement's
+		// description, and the connection doesn't write anything behind such an exchange (see
+		// holds()), so this would be a bug
 		if (parsing && cached.oids === null) {
 			throw Errors.generic(
 				"STATEMENT_PENDING",
@@ -897,7 +898,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return;
 		}
 
-		x.learn = true;
+		x.learn = x.fresh !== null;
 		run(x, name, serialize(built.oids, built, x.fresh || {}));
 	}
 
@@ -2656,9 +2657,22 @@ function cost(x: QueryExchange | SimpleExchange) {
 	}
 }
 
-/** @returns whether the cached `entry` can run `statement` as it is: described, and of the statement's shape */
-function usable(entry: Entry, statement: Statement): entry is Entry & { oids: number[] } {
-	return entry.oids !== null && entry.state === "ready" && entry.version === statement.version;
+/**
+ * @param entry - the connection's entry for the name of `statement`
+ * @param statement - the pool's statement, whose `version` counts the shapes it has had
+ * @returns whether a query can bind `entry` as it is: the server has parsed it ("ready", and not
+ *   "stale"), and has described it with the shape that the statement has now
+ */
+function usable(
+	entry: Entry,
+	statement: Statement,
+): entry is Entry & { oids: number[]; columns: Column[] } {
+	return (
+		entry.oids !== null &&
+		entry.columns !== null &&
+		entry.state === "ready" &&
+		entry.version === statement.version
+	);
 }
 
 /**
