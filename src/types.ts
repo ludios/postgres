@@ -465,15 +465,6 @@ export class Types {
 		return string;
 	}
 
-	/**
-	 * Learns the arrays and the domains of the database, and the OIDs of the types that the
-	 * application gave by name.
-	 * @param run - runs a query text on the database
-	 */
-	load(run: Run) {
-		return Promise.all([this.#fetched(run), this.#named.length && this.#names(run)]);
-	}
-
 	async #names(run: Run) {
 		const wanted = [
 				...new Set(
@@ -538,6 +529,15 @@ export class Types {
 				}
 			}),
 		);
+	}
+
+	/**
+	 * Learns the arrays and the domains of the database, and the OIDs of the types that the
+	 * application gave by name.
+	 * @param run - runs a query text on the database
+	 */
+	load(run: Run) {
+		return Promise.all([this.#fetched(run), this.#named.length && this.#names(run)]);
 	}
 }
 
