@@ -626,17 +626,22 @@ test("A query that waits for its statement's description binds the statement tha
 	using three = await sql.reserve();
 	const query = (sql: ISql, value: number) => sql`select ${value}::int as x`,
 		{ name } = (await query(three, 0)).statement;
-	// `two` refuses the name, so its query renames the statement to `name + "_"` for the whole pool
+	// The server refuses the Parse of this name on `two` (42P05), and the pool then names the
+	// statement `name + "_"` for every connection
 	await two.unsafe('prepare "' + name + '" as select 0');
-	// The statement that `one` would run if it bound the new name
+	// What `one` would run if it bound the pool's new name
 	await one.unsafe('prepare "' + name + '_" as select $1::int + 888 as x');
-	// `one` answers its Describe only after the sleep, which is after `two` has renamed the statement
-	const sleep = one.unsafe("select pg_sleep(0.2)").execute(),
+	// `one` waits for the lock that `three` holds, so it describes the statement only after `two`
+	// has made the pool rename it
+	await three`select pg_advisory_lock(960)`;
+	const locked = one.unsafe("select pg_advisory_xact_lock(960)").execute(),
 		waiting = query(one, 111).execute(),
 		[{ x: renamed }] = await query(two, 222),
-		[{ x }] = await waiting;
-	await sleep;
-	expect([renamed, x]).toEqual([222, 111]);
+		renamed_to = (await query(three, 0)).statement.name;
+	await three`select pg_advisory_unlock(960)`;
+	const [{ x }] = await waiting;
+	await locked;
+	expect([renamed, renamed_to, x]).toEqual([222, name + "_", 111]);
 });
 
 test("A statement whose Parse failed behind a query that left a transaction open is prepared again when used", async () => {
