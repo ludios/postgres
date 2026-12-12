@@ -757,7 +757,7 @@ await sql`
 
 #### BEGIN / COMMIT `await sql.begin([options = ''], fn) -> fn()`
 
-Use `sql.begin` to start a new transaction. Postgres.js will reserve a connection for the transaction and call the callback function with the transaction (named `tx` in the examples below), which makes queries as `sql` does, but in the transaction. A query that the callback makes with `sql` instead of `tx` runs outside the transaction, on another connection: with `max: 1`, it waits for the transaction's connection, so a callback that awaits it never finishes (unless `queue_timeout` is set). `sql.begin` will resolve with the returned value from the callback function.
+Use `sql.begin` to start a new transaction. Postgres.js will reserve a connection for the transaction and call the callback function with the transaction (named `tx` in the examples below), which makes queries as `sql` does, but in the transaction. A query that the callback makes with `sql` instead of `tx` runs outside the transaction, on another connection, so a callback that awaits it holds one connection while it waits for another. When as many such transactions as the pool has connections (`max`) wait at the same time, none of them ever gets its second connection: their callbacks never finish, and every later request waits too (unless `queue_timeout` is set). With `max: 1`, one such transaction is enough. `sql.begin` will resolve with the returned value from the callback function.
 
 `BEGIN` is automatically sent with the optional options, and if anything fails `ROLLBACK` will be called so the connection can be released and execution can continue.
 
