@@ -510,12 +510,14 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	}
 
 	/**
-	 * Writes what waits in `pending`, in order, unless an exchange must run alone, a cancel request
-	 * holds the connection, or write() is making an exchange. User code that write() runs (a debug
+	 * Writes what waits in `pending`, in order, until the next exchange must wait: for an exchange in
+	 * flight that must run alone (`blocker`), for the cursors that the end of a transaction waits for
+	 * (`fence`), for a cancel request (see hold()), or, if it must run alone itself, for what is in
+	 * flight. Writes nothing while write() makes an exchange: user code that write() runs (a debug
 	 * callback, a custom type's serializer) can call this, by cancel() of a waiting query, or by
-	 * queue() of a query that the pool gives the connection (say, after a release of its lease).
-	 * Writing then would put the next exchange in `sent` ahead of the one whose messages are in
-	 * `out` already; the release() that called write() goes on once write() returns.
+	 * queue() of a query that the pool gives the connection meanwhile, and writing then would put
+	 * the next exchange in `sent` ahead of the one whose messages are in `out` already. The release()
+	 * that called write() goes on once write() returns.
 	 */
 	function release() {
 		if (writing !== null) {
@@ -1294,9 +1296,9 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	}
 
 	/**
-	 * @returns whether no exchange waits to be written, waits for its ReadyForQuery, or waits for
-	 *   settle_soon(). A cancel request in flight, and a cursor whose callback runs between two of
-	 *   its steps, do not count.
+	 * @returns whether no exchange waits to be written, is being written, waits for its
+	 *   ReadyForQuery, or waits for settle_soon(). A cancel request in flight, and a cursor whose
+	 *   callback runs between two of its steps, do not count.
 	 */
 	function idle() {
 		return connection.inflight === 0;

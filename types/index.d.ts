@@ -638,7 +638,7 @@ declare namespace postgres {
 		 * has a signal when the pool hands it to a connection runs alone there, unless the pool
 		 * estimates its statement at under 100 ms; a query that has another sent after it on its
 		 * connection doesn't get a cancel request (see `cancel()`). For a time limit that always
-		 * holds, use `statement_timeout`. A second call replaces the first signal; to cancel on
+		 * holds, use `statement_timeout`. A second call with a signal replaces the first signal; to cancel on
 		 * either of two, pass `AbortSignal.any([a, b])`.
 		 */
 		signal(signal: AbortSignal | null | undefined): this;
