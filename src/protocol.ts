@@ -1,117 +1,132 @@
-export function Writer(size = 16384) {
-	let b = Buffer.allocUnsafe(size),
-		i = 0,
-		at = 0;
+/** Writes the messages of the protocol into a buffer, which take() hands over */
+export class Writer {
+	readonly #size: number;
+	#b: Buffer<ArrayBuffer>;
+	#i = 0;
+	#at = 0;
 
-	const w = {
-		get length() {
-			return i;
-		},
-		type(x: number) {
-			fit(5);
-			at = i;
-			b[i] = x;
-			i += 5;
-			return w;
-		},
-		untyped() {
-			fit(4);
-			at = i;
-			i += 4;
-			return w;
-		},
-		end() {
-			b.writeInt32BE(i - at - 1, at + 1);
-			return w;
-		},
-		end_untyped() {
-			b.writeInt32BE(i - at, at);
-			return w;
-		},
-		str(x: string) {
-			fit(x.length * 3 + 1);
-			i += b.write(x, i);
-			b[i++] = 0;
-			return w;
-		},
-		bytes(x: string | Uint8Array) {
-			if (typeof x === "string") {
-				fit(x.length * 3);
-				i += b.write(x, i);
-			} else {
-				fit(x.length);
-				b.set(x, i);
-				i += x.length;
-			}
-			return w;
-		},
-		value(x: Value) {
-			if (x === null || x === undefined) {
-				return w.i32(-1);
-			}
-			const n = i;
-			i += 4;
-			w.bytes(x);
-			b.writeInt32BE(i - n - 4, n);
-			return w;
-		},
-		u8(x: number) {
-			fit(1);
-			b[i++] = x;
-			return w;
-		},
-		i16(x: number) {
-			fit(2);
-			b.writeInt16BE(x, i);
-			i += 2;
-			return w;
-		},
-		u16(x: number) {
-			fit(2);
-			b.writeUInt16BE(x, i);
-			i += 2;
-			return w;
-		},
-		i32(x: number) {
-			fit(4);
-			b.writeInt32BE(x, i);
-			i += 4;
-			return w;
-		},
-		truncate(n: number) {
-			i = n;
-			return w;
-		},
-		take() {
-			const out = i < 4096 ? Buffer.from(b.subarray(0, i)) : b.subarray(0, i);
-			if (i >= 4096) {
-				b = Buffer.allocUnsafe(size);
-			}
-			i = at = 0;
-			return out;
-		},
-	};
+	/** @param size - how many bytes the buffer starts with, and starts with again once take() has handed it over */
+	constructor(size = 16384) {
+		this.#size = size;
+		this.#b = Buffer.allocUnsafe(size);
+	}
 
-	return w;
+	get length() {
+		return this.#i;
+	}
 
-	function fit(n: number) {
-		if (b.length - i >= n) {
+	type(x: number) {
+		this.#fit(5);
+		this.#at = this.#i;
+		this.#b[this.#i] = x;
+		this.#i += 5;
+		return this;
+	}
+
+	untyped() {
+		this.#fit(4);
+		this.#at = this.#i;
+		this.#i += 4;
+		return this;
+	}
+
+	end() {
+		this.#b.writeInt32BE(this.#i - this.#at - 1, this.#at + 1);
+		return this;
+	}
+
+	end_untyped() {
+		this.#b.writeInt32BE(this.#i - this.#at, this.#at);
+		return this;
+	}
+
+	str(x: string) {
+		this.#fit(x.length * 3 + 1);
+		this.#i += this.#b.write(x, this.#i);
+		this.#b[this.#i++] = 0;
+		return this;
+	}
+
+	bytes(x: string | Uint8Array) {
+		if (typeof x === "string") {
+			this.#fit(x.length * 3);
+			this.#i += this.#b.write(x, this.#i);
+		} else {
+			this.#fit(x.length);
+			this.#b.set(x, this.#i);
+			this.#i += x.length;
+		}
+		return this;
+	}
+
+	value(x: Value) {
+		if (x === null || x === undefined) {
+			return this.i32(-1);
+		}
+		const n = this.#i;
+		this.#i += 4;
+		this.bytes(x);
+		this.#b.writeInt32BE(this.#i - n - 4, n);
+		return this;
+	}
+
+	u8(x: number) {
+		this.#fit(1);
+		this.#b[this.#i++] = x;
+		return this;
+	}
+
+	i16(x: number) {
+		this.#fit(2);
+		this.#b.writeInt16BE(x, this.#i);
+		this.#i += 2;
+		return this;
+	}
+
+	u16(x: number) {
+		this.#fit(2);
+		this.#b.writeUInt16BE(x, this.#i);
+		this.#i += 2;
+		return this;
+	}
+
+	i32(x: number) {
+		this.#fit(4);
+		this.#b.writeInt32BE(x, this.#i);
+		this.#i += 4;
+		return this;
+	}
+
+	truncate(n: number) {
+		this.#i = n;
+		return this;
+	}
+
+	take() {
+		const out =
+			this.#i < 4096 ? Buffer.from(this.#b.subarray(0, this.#i)) : this.#b.subarray(0, this.#i);
+		if (this.#i >= 4096) {
+			this.#b = Buffer.allocUnsafe(this.#size);
+		}
+		this.#i = this.#at = 0;
+		return out;
+	}
+
+	#fit(n: number) {
+		if (this.#b.length - this.#i >= n) {
 			return;
 		}
 
-		const prev = b;
-		b = Buffer.allocUnsafe(Math.max(size, prev.length * 2, i + n));
-		prev.copy(b, 0, 0, i);
+		const prev = this.#b;
+		this.#b = Buffer.allocUnsafe(Math.max(this.#size, prev.length * 2, this.#i + n));
+		prev.copy(this.#b, 0, 0, this.#i);
 	}
 }
-
-/** Writes the messages of the protocol into a buffer, which take() hands over */
-export type Writer = ReturnType<typeof Writer>;
 
 /** A parameter's value as sent: text, bytes, or null */
 export type Value = string | Uint8Array | null | undefined;
 
-const scratch = Writer(1024);
+const scratch = new Writer(1024);
 
 const S = 83,
 	H = 72,

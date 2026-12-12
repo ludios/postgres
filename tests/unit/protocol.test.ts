@@ -398,7 +398,7 @@ test("Column table oids, numbers and type oids are read unsigned, as in v3", asy
 });
 
 test("A parameter type oid above 2^31 is written as its four bytes", async () => {
-	const w = p.Writer(64);
+	const w = new p.Writer(64);
 	p.parse(w, "", "select $1", [0x80000001]);
 	const x = w.take();
 	expect(x.subarray(x.length - 4).toString("hex")).toBe("80000001");
@@ -607,7 +607,7 @@ test("Writer encodes any writes from any starting size, and a message taken stay
 			client_message,
 			client_message,
 			(size, [type_a, a], [type_b, b]) => {
-				const w = p.Writer(size),
+				const w = new p.Writer(size),
 					first = written(w, type_a, a),
 					second = written(w, type_b, b);
 				expect([hex(first), hex(second)]).toEqual([
