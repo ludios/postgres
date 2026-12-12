@@ -2127,7 +2127,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return again_warned(
 				x,
 				entry,
-				"prepared statement {name} already exists on connection {id} to {target}; retrying the query, and preparing its statement under another name from now on (behind a pooler that shares server connections, set prepare: false)",
+				"prepared statement {name} already exists on connection {id} to {target}; preparing its statement under another name from now on (behind a pooler that shares server connections, set prepare: false)",
 			);
 		}
 
@@ -2146,7 +2146,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return again_warned(
 				x,
 				entry,
-				"prepared statement {name} no longer exists on connection {id} to {target}; retrying the query with a new one",
+				"prepared statement {name} no longer exists on connection {id} to {target}; preparing it again when it is next used",
 			);
 		}
 
@@ -2170,18 +2170,24 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	}
 
 	/**
-	 * Runs `x` again if it can be run again (see retryable()), and logs `template` then.
-	 * @param entry - the entry of the prepared statement that the server refused or didn't find
-	 * @param template - the line, with `{name}` for the entry's name, `{id}` and `{target}`
+	 * Logs `template`, and runs `x` again if it can be run again (see retryable()).
+	 * @param entry - the entry of `x`, whose name the server refused or didn't find
+	 * @param template - the line, with `{name}` for the entry's name, and `{id}` and `{target}` for
+	 *   the connection's; `retrying` is added to its properties
 	 * @returns whether `x` runs again
 	 */
 	function again_warned(x: QueryExchange, entry: Entry, template: string) {
-		if (!retryable(x)) {
-			return false;
+		const retrying = retryable(x);
+		log.connection.warn(template, {
+			name: entry.name,
+			id: connection.id,
+			target: where,
+			retrying,
+		});
+		if (retrying) {
+			again(x, null);
 		}
-		log.connection.warn(template, { name: entry.name, id: connection.id, target: where });
-		again(x, null);
-		return true;
+		return retrying;
 	}
 
 	function stale(entry: Entry) {
