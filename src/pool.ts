@@ -2086,6 +2086,59 @@ class Statements {
 		return x;
 	}
 
+	#unnamed(text: string): Statement {
+		return {
+			key: null,
+			live: false,
+			name: "",
+			text,
+			ends: undefined,
+			shape: undefined,
+			version: 0,
+			used: 0,
+			cost: this.#scheduler ? this.known(text) : null,
+		};
+	}
+
+	#evict() {
+		let oldest: Named | undefined;
+		for (const x of this.#map.values()) {
+			if (oldest === undefined || x.used < oldest.used) {
+				oldest = x;
+			}
+		}
+		if (oldest !== undefined) {
+			oldest.live = false;
+			this.#map.delete(oldest.key);
+		}
+	}
+
+	#add(key: string, text: string) {
+		const statement: Named = {
+			key,
+			live: true,
+			name: this.#prefix + this.#counter++,
+			text,
+			ends: undefined,
+			shape: undefined,
+			version: 0,
+			used: this.#clock++,
+			cost: { est: undefined },
+			alone: undefined,
+		};
+		this.#map.set(key, statement);
+		if (this.#map.size > limit) {
+			this.#evict();
+		}
+		return statement;
+	}
+
+	#set(strings: TemplateStringsArray | string[]) {
+		const x = new Map<string, Statement>();
+		this.#templates.set(strings, x);
+		return x;
+	}
+
 	/**
 	 * @param built - a query as built: its text and parameter types
 	 * @param prepare - whether the query runs as a prepared statement
@@ -2117,59 +2170,6 @@ class Statements {
 			tagged.set(built.types, statement);
 		}
 		return statement;
-	}
-
-	#unnamed(text: string): Statement {
-		return {
-			key: null,
-			live: false,
-			name: "",
-			text,
-			ends: undefined,
-			shape: undefined,
-			version: 0,
-			used: 0,
-			cost: this.#scheduler ? this.known(text) : null,
-		};
-	}
-
-	#add(key: string, text: string) {
-		const statement: Named = {
-			key,
-			live: true,
-			name: this.#prefix + this.#counter++,
-			text,
-			ends: undefined,
-			shape: undefined,
-			version: 0,
-			used: this.#clock++,
-			cost: { est: undefined },
-			alone: undefined,
-		};
-		this.#map.set(key, statement);
-		if (this.#map.size > limit) {
-			this.#evict();
-		}
-		return statement;
-	}
-
-	#evict() {
-		let oldest: Named | undefined;
-		for (const x of this.#map.values()) {
-			if (oldest === undefined || x.used < oldest.used) {
-				oldest = x;
-			}
-		}
-		if (oldest !== undefined) {
-			oldest.live = false;
-			this.#map.delete(oldest.key);
-		}
-	}
-
-	#set(strings: TemplateStringsArray | string[]) {
-		const x = new Map<string, Statement>();
-		this.#templates.set(strings, x);
-		return x;
 	}
 
 	/** Empties the cache of prepared statements; the pool calls this once it has no connection left. */
