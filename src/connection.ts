@@ -349,7 +349,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		// custom type's serializer) that may cancel a query; null otherwise. See nothing_behind() and
 		// release().
 		writing: Exchange | null = null,
-		// Whether that user code canceled the query of `writing`, whose messages write() then drops
+		// Whether that user code canceled the query of `writing`, whose messages are then dropped
 		withdrawn = false,
 		drained: (() => void) | null = null,
 		status = ready.status,
@@ -568,12 +568,20 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		} finally {
 			writing = null;
 		}
-		if (withdrawn) {
-			withdrawn = false;
-			if (result !== skip) {
-				x.own = Errors.canceled();
-				result = skip;
-			}
+		const cancelled = withdrawn;
+		withdrawn = false;
+		// That user code closed the socket, which failed what was in `sent` and `pending`, but not `x`
+		if (closed) {
+			out.truncate(mark);
+			settle_error(x, copy_error(closed));
+			return;
+		}
+		// That user code canceled the query of `x`, which fails as canceled (also if the code then
+		// threw), as one canceled while it waits in `pending` does: nothing of it was sent
+		if (cancelled) {
+			out.truncate(mark);
+			settle_error(x, Errors.canceled());
+			return;
 		}
 		if (result === skip) {
 			out.truncate(mark);
@@ -999,34 +1007,62 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			sync(x, !!connection.lease);
 			return;
 		}
+		const mark = out.length;
+		let failure: Failure | null = null;
+		// The serializers and the debug callback are user code, which may cancel the query (see
+		// cancel())
+		writing = x;
+		try {
+			bind_described(x);
+		} catch (error) {
+			failure = as_error(error);
+		} finally {
+			writing = null;
+		}
+		if (withdrawn) {
+			withdrawn = false;
+			failure = Errors.canceled();
+		}
+		// Whatever was written of the Bind, Execute and Sync is dropped, so that the query doesn't run
+		if (failure !== null) {
+			out.truncate(mark);
+			x.synced = false;
+			x.own = failure;
+			sync(x, !!connection.lease);
+		}
+	}
+
+	/**
+	 * Writes the Bind, Execute and Sync of query exchange `x`, whose statement the server has just
+	 * described; or, for a retry whose statement has the shape it had, only the Sync, so that `x`
+	 * fails with the error that it retries.
+	 */
+	function bind_described(x: QueryExchange) {
 		const { built } = x.query.wire,
 			name = x.statement.name,
 			params = x.params || [],
 			columns = x.columns || [];
 
-		try {
-			if (x.verify) {
-				const previous = x.previous;
-				if (previous && same(previous, params, columns)) {
-					if (x.original) {
-						x.own = x.original;
-						return sync(x);
-					}
-				} else if (previous) {
-					stale(previous);
-					x.statement.version++;
+		if (x.verify) {
+			const previous = x.previous;
+			if (previous && same(previous, params, columns)) {
+				if (x.original) {
+					x.own = x.original;
+					sync(x);
+					return;
 				}
-				return run(x, "", serialize(params, built, {}));
+			} else if (previous) {
+				stale(previous);
+				x.statement.version++;
 			}
-			const entry = x.entry;
-			if (entry) {
-				learned(entry, x.statement, params, columns);
-			}
-			run(x, name, serialize(params, built, entry || {}));
-		} catch (error) {
-			x.own = as_error(error);
-			sync(x, !!connection.lease);
+			run(x, "", serialize(params, built, {}));
+			return;
 		}
+		const entry = x.entry;
+		if (entry) {
+			learned(entry, x.statement, params, columns);
+		}
+		run(x, name, serialize(params, built, entry || {}));
 	}
 
 	/**
@@ -1193,7 +1229,8 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			query.aborted = Errors.canceled();
 			return Promise.resolve();
 		}
-		// Called from the query's own debug callback or serializer: it fails as canceled, unsent
+		// Called from the query's own debug callback or serializer: it fails as canceled, and whatever
+		// was written of it is dropped (see write() and described())
 		if (writing !== null && writing.query === query) {
 			withdrawn = true;
 			return Promise.resolve();

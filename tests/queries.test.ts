@@ -402,25 +402,111 @@ test("A debug callback that releases a reserved connection doesn't swap the answ
 	expect([x, y]).toEqual([11, 22]);
 });
 
-test("A query canceled by its own debug callback fails with 57014 without being sent", async () => {
-	let cancel_self: (() => Promise<unknown>) | null = null;
+/**
+ * Makes a pool of one connection whose debug callback cancels the query whose text includes `mark`,
+ * as the query is written, and then runs `f` on the pool.
+ * @param f - makes the query, and gives `cancel_self()` a function that cancels it
+ * @param throws - whether the debug callback then throws
+ * @returns what `f` returns
+ */
+async function canceling_itself<T>(
+	mark: string,
+	f: (sql: ReturnType<typeof postgres>, cancel_self: (cancel: () => unknown) => void) => Promise<T>,
+	throws = false,
+) {
+	let cancel: (() => unknown) | null = null;
 	await using sql = postgres({
 		...options,
 		max: 1,
 		idle_timeout: null,
 		debug: (_connection, text) => {
-			if (cancel_self !== null && text.includes("pg_sleep")) {
-				void cancel_self();
+			if (cancel !== null && text.includes(mark)) {
+				const cancel_query = cancel;
+				cancel = null;
+				cancel_query();
+				if (throws) {
+					throw new Error("callback failure");
+				}
+			}
+		},
+	});
+	return await f(sql, (x) => {
+		cancel = x;
+	});
+}
+
+test("A query canceled by its own debug callback fails with 57014 without being sent", async () => {
+	const started = performance.now(),
+		[code, x] = await canceling_itself("pg_sleep", async (sql, cancel_self) => {
+			const query = sql`select pg_sleep(3), 1 as x`.execute();
+			cancel_self(() => query.cancel());
+			return [await query.catch((e) => e.code), (await sql`select 2 as x`)[0].x];
+		});
+	expect([code, performance.now() - started < 1000, x]).toEqual(["57014", true, 2]);
+});
+
+test("A query with a parameter canceled by its own debug callback, once described, doesn't run", async () => {
+	const outcome = await canceling_itself("insert into withdrawn", async (sql, cancel_self) => {
+		await sql`create temp table withdrawn (x int)`;
+		// The server infers the parameter's type, so the debug callback runs once it has described it
+		const query = sql`insert into withdrawn values (${1})`.execute();
+		cancel_self(() => query.cancel());
+		const code = await query.catch((e) => e.code),
+			[{ count }] = await sql`select count(*)::int as count from withdrawn`;
+		return [code, count];
+	});
+	expect(outcome).toEqual(["57014", 0]);
+});
+
+test("A query canceled by its own debug callback that then throws fails with 57014", async () => {
+	const code = await canceling_itself(
+		"thrown",
+		async (sql, cancel_self) => {
+			const query = sql`select 1 as thrown`.execute();
+			cancel_self(() => query.cancel());
+			return await query.catch((e) => e.code);
+		},
+		true,
+	);
+	expect(code).toBe("57014");
+});
+
+test("A query canceled by its own debug callback on a reserved connection keeps its transaction", async () => {
+	const outcome = await canceling_itself("kept", async (sql, cancel_self) => {
+		await using reserved = await sql.reserve();
+		await reserved`begin`;
+		const query = reserved`select 1 as kept`.execute();
+		cancel_self(() => query.cancel());
+		const code = await query.catch((e) => e.code),
+			[{ x }] = await reserved`select 2 as x`;
+		await reserved`rollback`;
+		return [code, x];
+	});
+	expect(outcome).toEqual(["57014", 2]);
+});
+
+test("A query whose socket closes while its debug callback runs fails instead of waiting forever", async () => {
+	let raw: net.Socket | null = null;
+	await using sql = postgres({
+		...options,
+		max: 1,
+		idle_timeout: null,
+		socket: () => (raw = net.connect(pg_port, "localhost")),
+		debug: (_connection, text) => {
+			if (raw !== null && text.includes("doomed")) {
+				raw.emit("error", new Error("doomed"));
 			}
 		},
 	});
 	await sql`select 1`;
-	const query = sql`select pg_sleep(3), 1 as x`.execute(),
-		started = performance.now();
-	cancel_self = () => query.cancel();
-	const code = await query.catch((e) => e.code),
-		[{ x }] = await sql`select 2 as x`;
-	expect([code, performance.now() - started < 1000, x]).toEqual(["57014", true, 2]);
+	const outcome = await Promise.race([
+		sql`select 1 as doomed`.then(
+			() => "resolved",
+			() => "rejected",
+		),
+		delay(3000).then(() => "pending"),
+	]);
+	expect(outcome).toBe("rejected");
 });
 
 test("A query given .signal() runs alone, so that its signal can cancel it while other queries wait", async () => {
