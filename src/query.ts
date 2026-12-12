@@ -295,6 +295,30 @@ export class Query extends Promise<any> {
 		return this;
 	}
 
+	run() {
+		this.started = this.handler.options.timers.now();
+		const t = channels.query;
+		if (t && active(t)) {
+			start(t, (this.trace = context(this)), () => this.handler(this));
+		} else {
+			this.handler(this);
+		}
+	}
+
+	handle() {
+		if (this.executed) {
+			return;
+		}
+
+		this.executed = true;
+		queueMicrotask(() => this.run());
+	}
+
+	execute() {
+		this.handle();
+		return this;
+	}
+
 	cursor(rows: number | CursorFn = 1, fn?: CursorFn) {
 		this.options.simple = false;
 		if (typeof rows === "function") {
@@ -390,30 +414,6 @@ export class Query extends Promise<any> {
 
 	values() {
 		this.is_raw = "values";
-		return this;
-	}
-
-	handle() {
-		if (this.executed) {
-			return;
-		}
-
-		this.executed = true;
-		queueMicrotask(() => this.run());
-	}
-
-	run() {
-		this.started = this.handler.options.timers.now();
-		const t = channels.query;
-		if (t && active(t)) {
-			start(t, (this.trace = context(this)), () => this.handler(this));
-		} else {
-			this.handler(this);
-		}
-	}
-
-	execute() {
-		this.handle();
 		return this;
 	}
 
