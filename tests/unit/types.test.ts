@@ -2,7 +2,7 @@ import { expect, test } from "vitest";
 import * as fc from "fast-check";
 import { Types, binary_decoder, infer, text_decoder } from "../../src/types.ts";
 
-const types = Types({}),
+const types = new Types({}),
 	parse = (oid: number, x: string) => types.parser(oid)(x),
 	serialize = (oid: number, x: unknown) => types.serializer(oid)(x) as string;
 
@@ -215,7 +215,7 @@ test("Array NULL with the box ; delimiter", async () => {
 
 test("Array parser is not called for NULL", async () => {
 	const parsed: string[] = [],
-		custom = Types({
+		custom = new Types({
 			types: {
 				text: {
 					to: 25,
@@ -287,7 +287,7 @@ test("Type names like constructor and __proto__ are not looked up on Object.prot
 });
 
 test("A custom type named __proto__ resolves to its OID", async () => {
-	const custom = Types({
+	const custom = new Types({
 		types: {
 			p: { to: "__proto__", from: ["__proto__"], serialize: String, parse: (x) => "p:" + x },
 		},
@@ -355,7 +355,7 @@ function embedded(text: string) {
 }
 
 /** The types of a pool with the default `infer: false`, which reads a timestamp as UTC */
-const utc_types = Types({ infer: false });
+const utc_types = new Types({ infer: false });
 
 /**
  * @param oid - the type of the value
@@ -453,7 +453,7 @@ test("Decode infinity, BC, years past 9999 and offsets in seconds through the te
 });
 
 test("Read a timestamp as local time with its text parser, which has no decoder", async () => {
-	expect([text_decoder(1114, Types({ infer: true }).parser(1114))]).toEqual([null]);
+	expect([text_decoder(1114, new Types({ infer: true }).parser(1114))]).toEqual([null]);
 });
 
 /**
@@ -594,26 +594,26 @@ test("Decode arrays with a lower bound other than 1 without the bounds, as their
  * @returns the types of a pool whose options.types parses `oid` itself
  */
 function custom_types(oid: number) {
-	return Types({ types: { x: { to: oid, from: [oid], serialize: String, parse: String } } });
+	return new Types({ types: { x: { to: oid, from: [oid], serialize: String, parse: String } } });
 }
 
 /**
- * @param pool_types - what Types() returned
+ * @param pool_types - what new Types() returned
  * @param oid - the type of a column
  * @returns the decoder of the binary format that a column of type `oid` gets, or null
  */
-function binary_of(pool_types: ReturnType<typeof Types>, oid: number) {
+function binary_of(pool_types: Types, oid: number) {
 	return binary_decoder(oid, pool_types.parser(oid))!;
 }
 
 test("Read as text the types without a binary decoder, and those whose parser or elements' parser is not the built-in one", async () => {
-	const named = Types({
+	const named = new Types({
 			types: { x: { to: "ints", from: ["ints"], serialize: String, parse: String } },
 		}),
 		row = { oid: 1007, array: 0, delimiter: ",", name: "ints", schema: "public", visible: true },
 		// As `sql.options.parsers[17] = String` does, before any query reads a bytea
-		replaced = Types({ infer: false }),
-		serialize_only = Types({ types: { x: { to: 1007, serialize: String } } });
+		replaced = new Types({ infer: false }),
+		serialize_only = new Types({ types: { x: { to: 1007, serialize: String } } });
 	// Answers only the query that looks up the named types
 	await named.load(async (text) => (text.includes("t.typname in") ? [row] : []));
 	replaced.parsers[17] = String;

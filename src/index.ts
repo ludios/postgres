@@ -93,7 +93,7 @@ function typed_parameters(types: Record<string, PostgresType>) {
 
 function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 	const options = parse_options(a, b),
-		types = options.shared_types || Types(options),
+		types = options.shared_types || new Types(options),
 		pool = Pool(options, types),
 		subscribe = options.no_subscribe
 			? null
@@ -107,9 +107,9 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 		);
 	}
 
-	options.resolve = types.resolve;
-	options.parsers = view(types.parsers, types.parser);
-	options.serializers = view(types.serializers, types.serializer);
+	options.resolve = (type) => types.resolve(type);
+	options.parsers = view(types.parsers, (oid) => types.parser(oid));
+	options.serializers = view(types.serializers, (oid) => types.serializer(oid));
 
 	const typed = typed_parameters(options.types),
 		sql = Sql(handler);
@@ -1264,12 +1264,12 @@ export type Options = postgres.ParsedOptions<Record<string, any>> & {
 	/** The password file (PGPASSFILE, or ~/.pgpass) */
 	passfile: string | undefined;
 	/** The types of the pool that made this one (a Subscribe's), so that they are looked up once */
-	shared_types?: ReturnType<typeof Types>;
+	shared_types?: Types;
 	/** What the pools made from one set of options share: the keys of the log lines that are logged once (see log.ts's once()) */
 	shared: { once: Set<string> };
 	timers: Timers;
 	/** Resolves a type given by name to its oid, once the types are loaded */
-	resolve: ReturnType<typeof Types>["resolve"];
+	resolve: Types["resolve"];
 };
 
 function parse_options(a?: string | Record<string, any>, b?: Record<string, any>): Options {

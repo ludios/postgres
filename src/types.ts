@@ -345,120 +345,126 @@ const shaped_types = {
 	},
 };
 
-export function Types(
-	options: {
-		transform?: Options["transform"];
-		infer?: boolean;
-		types?: Record<string, PostgresType>;
-	} = {},
-) {
-	const parsers: Record<number, Parser> = {},
-		serializers: Record<number, Serializer> = {},
-		// The element type and the delimiter of each array type
-		elements: Record<number, [number, string]> = {},
-		undefined_value = options.transform && options.transform.undefined;
-
-	Object.entries(arrays).forEach(
-		([oid, array]) => (elements[array] = [+oid, +oid === 603 ? ";" : ","]),
-	);
-	register(options.infer === false ? shaped_types : types);
-	Object.assign(parsers, dates);
-	if (options.infer === false) {
-		parsers[1114] = parse_date;
-	}
-	const custom = Object.values<PostgresType>(options.types || {}),
-		named = custom.filter((x) => [x.to].concat(x.from || []).some((y) => typeof y === "string")),
-		oids = new Map<string, number>();
-
-	register(custom.filter((x) => !named.includes(x)));
-
+/**
+ * A pool's types: the parser and the serializer of each type's OID, among them the application's
+ * (`options.types`), and those of the arrays and domains that load() finds in the database
+ */
+export class Types {
+	/** The parser of each type that has one so far, by OID; parser() adds those that it derives */
+	readonly parsers: Record<number, Parser> = {};
+	/** The serializer of each type that has one so far, by OID; serializer() adds those that it derives */
+	readonly serializers: Record<number, Serializer> = {};
+	/** Whether the application gave a type by name, so that load() must look its OID up */
+	readonly named: boolean;
+	// The element type and the delimiter of each array type
+	readonly #elements: Record<number, [number, string]> = {};
+	readonly #undefined_value: unknown;
+	/** The application's types that name a type (not give its OID) */
+	readonly #named: PostgresType[];
+	/** The OID that load() found for each name */
+	readonly #oids = new Map<string, number>();
 	// The base type of each domain
-	const bases: Record<number, number> = {};
+	readonly #bases: Record<number, number> = {};
 
-	return {
-		parser,
-		serializer,
-		load,
-		resolve,
-		named: named.length > 0,
-		parsers,
-		serializers,
-	};
+	/** @param options - the pool's options, of which only these three are read */
+	constructor(
+		options: {
+			transform?: Options["transform"];
+			infer?: boolean;
+			types?: Record<string, PostgresType>;
+		} = {},
+	) {
+		this.#undefined_value = options.transform && options.transform.undefined;
+		Object.entries(arrays).forEach(
+			([oid, array]) => (this.#elements[array] = [+oid, +oid === 603 ? ";" : ","]),
+		);
+		this.#register(options.infer === false ? shaped_types : types);
+		Object.assign(this.parsers, dates);
+		if (options.infer === false) {
+			this.parsers[1114] = parse_date;
+		}
+		const custom = Object.values<PostgresType>(options.types || {});
+		this.#named = custom.filter((x) =>
+			[x.to].concat(x.from || []).some((y) => typeof y === "string"),
+		);
+		this.#register(custom.filter((x) => !this.#named.includes(x)));
+		this.named = this.#named.length > 0;
+	}
 
 	/**
 	 * @param type - a type's OID, or a type's name (as given to `sql.typed()` or in `options.types`)
 	 * @returns the OID; for a name, the OID that the pool loaded for it, or 0 (which leaves the type
 	 * to the server) if the pool has not loaded one
 	 */
-	function resolve(type: number | string) {
-		return typeof type === "string" ? (oids.get(type) ?? 0) : type;
+	resolve(type: number | string) {
+		return typeof type === "string" ? (this.#oids.get(type) ?? 0) : type;
 	}
 
-	function register(xs: Record<string, PostgresType> | PostgresType[]) {
+	#register(xs: Record<string, PostgresType> | PostgresType[]) {
 		Object.values(xs).forEach((x) => {
-			// Numbers: names() resolves a named type's names before it registers the type
+			// Numbers: #names() resolves a named type's names before it registers the type
 			const from = ([] as (number | string)[]).concat(x.from || []) as number[];
 			const { parse, serialize } = x;
 			if (parse) {
-				from.forEach((oid) => (parsers[oid] = parse));
+				from.forEach((oid) => (this.parsers[oid] = parse));
 			}
 			if (serialize) {
-				serializers[x.to as number] = serialize;
-				from.forEach((oid) => (serializers[oid] = serialize));
+				this.serializers[x.to as number] = serialize;
+				from.forEach((oid) => (this.serializers[oid] = serialize));
 			}
 		});
 	}
 
-	function parser(oid: number): Parser {
-		if (oid in parsers) {
-			return parsers[oid];
+	parser(oid: number): Parser {
+		if (oid in this.parsers) {
+			return this.parsers[oid];
 		}
 
-		if (oid in bases) {
-			return (parsers[oid] = parser(bases[oid]));
+		if (oid in this.#bases) {
+			return (this.parsers[oid] = this.parser(this.#bases[oid]));
 		}
 
-		if (oid in elements) {
-			const [element, delimiter] = elements[oid],
-				parse = parser(element);
+		if (oid in this.#elements) {
+			const [element, delimiter] = this.#elements[oid],
+				parse = this.parser(element);
 			const array: Parser = (x) => parse_array(x, parse === identity ? null : parse, delimiter);
 			// So that binary_decoder() can tell which parser the elements get
 			array.element = parse;
-			return (parsers[oid] = array);
+			return (this.parsers[oid] = array);
 		}
 
 		return identity;
 	}
 
-	function serializer(oid: number): Serializer {
-		if (oid in serializers) {
-			return serializers[oid];
+	serializer(oid: number): Serializer {
+		if (oid in this.serializers) {
+			return this.serializers[oid];
 		}
 
-		if (oid in bases) {
-			return (serializers[oid] = serializer(bases[oid]));
+		if (oid in this.#bases) {
+			return (this.serializers[oid] = this.serializer(this.#bases[oid]));
 		}
 
-		if (oid in elements) {
-			const [element, delimiter] = elements[oid],
-				serialize = serializer(element);
-			return (serializers[oid] = (xs: unknown) =>
+		if (oid in this.#elements) {
+			const [element, delimiter] = this.#elements[oid],
+				serialize = this.serializer(element);
+			return (this.serializers[oid] = (xs: unknown) =>
 				Array.isArray(xs)
-					? serialize_array(xs, serialize, delimiter, undefined_value)
+					? serialize_array(xs, serialize, delimiter, this.#undefined_value)
 					: serialize(xs));
 		}
 
 		return string;
 	}
 
-	function load(run: Run) {
-		return Promise.all([fetched(run), named.length && names(run)]);
+	load(run: Run) {
+		return Promise.all([this.#fetched(run), this.#named.length && this.#names(run)]);
 	}
 
-	async function names(run: Run) {
+	async #names(run: Run) {
 		const wanted = [
 				...new Set(
-					named
+					this.#named
 						.flatMap((x) => [x.to].concat(x.from || []))
 						.filter((x): x is string => typeof x === "string"),
 				),
@@ -478,9 +484,9 @@ export function Types(
 			const [schema, name] = x.includes(".") ? x.split(".") : [null, x],
 				row = rows.find((r) => r.name === name && (schema ? r.schema === schema : r.visible));
 			if (row) {
-				oids.set(x, row.oid);
-				if (row.array && !(row.array in elements)) {
-					elements[row.array] = [row.oid, row.delimiter];
+				this.#oids.set(x, row.oid);
+				if (row.array && !(row.array in this.#elements)) {
+					this.#elements[row.array] = [row.oid, row.delimiter];
 				}
 			} else {
 				missing.push(x);
@@ -494,28 +500,28 @@ export function Types(
 					: "The type " + missing[0] + " does not exist",
 			);
 		}
-		register(
-			named.map((x) => ({
+		this.#register(
+			this.#named.map((x) => ({
 				...x,
-				to: resolve(x.to),
-				from: ([] as (number | string)[]).concat(x.from || []).map(resolve),
+				to: this.resolve(x.to),
+				from: ([] as (number | string)[]).concat(x.from || []).map((y) => this.resolve(y)),
 			})),
 		);
 	}
 
-	function fetched(run: Run) {
+	#fetched(run: Run) {
 		return run(
 			"select oid::int, typelem::int as element, typdelim as delimiter, typbasetype::int as base, typtype as kind " +
 				"from pg_catalog.pg_type where typtype = 'd' or (typcategory = 'A' and oid >= 16384)",
 		).then((rows) =>
 			rows.forEach(({ oid, element, delimiter, base, kind }) => {
-				if (oid in parsers || oid in serializers) {
+				if (oid in this.parsers || oid in this.serializers) {
 					return;
 				}
 				if (kind === "d") {
-					bases[oid] = base;
-				} else if (element && !(oid in elements)) {
-					elements[oid] = [element, delimiter];
+					this.#bases[oid] = base;
+				} else if (element && !(oid in this.#elements)) {
+					this.#elements[oid] = [element, delimiter];
 				}
 			}),
 		);

@@ -296,8 +296,9 @@ type Shape = {
 	compilable: boolean;
 };
 
-/** What the pool gives a connection: the type registry's functions, and the pool's callbacks */
-export type Events = Pick<ReturnType<typeof Types>, "parser" | "serializer"> & {
+/** What the pool gives a connection: the pool's types, and the pool's callbacks */
+export type Events = {
+	types: Types;
 	// Method signatures: TypeScript checks their parameters bivariantly, so that the pool's callbacks
 	// may take the Pooled connection that it made out of the Connection.
 	/** Called once the connection may take queries again */
@@ -978,7 +979,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 */
 	function serialize(oids: number[], built: Built, cache: { serializers?: Serializer[] | null }) {
 		if (!cache.serializers) {
-			cache.serializers = oids.map((x, i) => events.serializer(built.oids[i] || x));
+			cache.serializers = oids.map((x, i) => events.types.serializer(built.oids[i] || x));
 		}
 		const serializers = cache.serializers,
 			values = built.values,
@@ -1740,7 +1741,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	}
 
 	function column(name: string, table: number, number: number, type: number): Column {
-		const parser = events.parser(type);
+		const parser = events.types.parser(type);
 		return {
 			name: transform.column.from ? transform.column.from(name) : name,
 			parser: parser.identity ? null : parser,

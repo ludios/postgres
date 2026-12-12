@@ -220,14 +220,13 @@ export function backoff_seconds(backoff: Options["backoff"], retries: number) {
 	return typeof backoff === "function" ? backoff(retries) : Number(backoff);
 }
 
-export function Pool(options: Options, types: ReturnType<typeof Types>) {
+export function Pool(options: Options, types: Types) {
 	const { setTimeout, clearTimeout, now } = options.timers,
 		statements = new Statements(options.scheduler),
 		connections = new Set<Pooled>(),
 		waiting = new Queue<Job>(queue_emptied),
 		events = {
-			parser: types.parser,
-			serializer: types.serializer,
+			types,
 			onready,
 			onclose,
 			onnotify: options.onnotify,

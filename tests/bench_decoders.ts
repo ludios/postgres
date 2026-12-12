@@ -9,7 +9,7 @@
 // than its text path; its rows time one that makes the text of each element from the binary.
 import { Types, binary_decoder, text_decoder } from "../src/types.ts";
 
-const types = Types({ infer: false }),
+const types = new Types({ infer: false }),
 	values = 2000,
 	repeats = 200,
 	rounds = 7;
