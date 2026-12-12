@@ -971,6 +971,15 @@ test("result.statement and query.statement have the documented name, string, typ
 	]).toEqual(["select $1::int as a", [23], ["a"], true, "", "select 1 as b", ["b"]]);
 });
 
+test("Each result of a query with several statements has its own columns in its statement", async () => {
+	const [a, b, c] = await sql.unsafe("select 1 as a; select 2 as b; set application_name = 'x'");
+	expect([a, b, c].map((r) => r.statement.columns.map((x: { name: string }) => x.name))).toEqual([
+		["a"],
+		["b"],
+		[],
+	]);
+});
+
 test("debug gets the values as sent and the parameter types, also on first use", async () => {
 	const calls: unknown[] = [];
 	await using sql = postgres({

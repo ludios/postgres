@@ -2,6 +2,7 @@ import Stream from "stream";
 import * as p from "./protocol.ts";
 import { Errors, as_error, copy_error, query_error } from "./errors.ts";
 import Result from "./result.ts";
+import type { Described } from "./result.ts";
 import { CLOSE } from "./query.ts";
 import type { Query } from "./query.ts";
 import type { Column, Value } from "./protocol.ts";
@@ -1812,15 +1813,14 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		result.command = command;
 		result.count = count;
 		result.state = connection.backend;
-		result.statement = item;
 		if (item.kind === "internal") {
 			return;
 		}
-		item.query.source = item;
 		// The RowDescription gave each result of a simple query its columns; one after it has none
 		if (item.kind !== "simple") {
 			result.columns = result.columns || item.columns;
 		}
+		item.query.described = result.statement = statement_of(item, result.columns || []);
 
 		if (item.kind === "simple") {
 			finalize_copy(item, command, count);
@@ -2688,6 +2688,25 @@ function finish(x: UserExchange | LocalExchange) {
 	}
 
 	query.resolve(x.result);
+}
+
+/**
+ * @param x - an exchange whose statement the server has completed
+ * @param columns - the columns of that statement's result
+ * @returns what `.statement` gives for the result, and for the exchange's query
+ */
+function statement_of(x: UserExchange, columns: Column[]): Described {
+	if (x.kind === "simple") {
+		return { name: "", string: x.text, types: [], columns };
+	}
+	// A step's own exchange learns nothing of the statement: the cursor's did
+	const { statement, params, entry } = x.kind === "step" ? x.origin : x;
+	return {
+		name: statement.name,
+		string: statement.text,
+		types: params || (entry && entry.oids) || [],
+		columns,
+	};
 }
 
 /** @returns the text of the statement of exchange `x`; "" for an exchange that has none */

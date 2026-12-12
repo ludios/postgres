@@ -3,10 +3,10 @@ import { build, is_query, Join, join_strings } from "./build.ts";
 import { ours } from "./errors.ts";
 import { channels, active, start, finish, now, user_name } from "./diagnostics.ts";
 import { log_at, excerpt, log, reason, slow_query_ms, target } from "./log.ts";
-import { statement } from "./result.ts";
+import type { Described } from "./result.ts";
 import type postgres from "../types/index.js";
 import type { Built } from "./build.ts";
-import type { Exchange, Connection } from "./connection.ts";
+import type { Connection } from "./connection.ts";
 import type { Options } from "./index.ts";
 import type { Cost, Statement } from "./pool.ts";
 import type { Backend } from "./protocol.ts";
@@ -58,8 +58,8 @@ export class Query extends Promise<any> {
 	declare options: QueryOptions;
 	/** The `{ pid, secret }` of the backend process whose connection ran this Query. */
 	declare state: Backend | null;
-	/** The connection's pipeline item that ran this Query. */
-	declare source: Exchange | null;
+	/** The statement that the server completed last for this Query, as `.statement` gives it */
+	declare described: Described | null;
 	declare active: boolean;
 	declare executed: boolean;
 	declare settled: boolean;
@@ -131,7 +131,7 @@ export class Query extends Promise<any> {
 		this.options = options;
 
 		this.state = null;
-		this.source = null;
+		this.described = null;
 		this.active = false;
 		this.executed = false;
 		this.settled = false;
@@ -190,7 +190,7 @@ export class Query extends Promise<any> {
 	}
 
 	get statement() {
-		return this.source && statement(this.source);
+		return this.described;
 	}
 
 	build() {
