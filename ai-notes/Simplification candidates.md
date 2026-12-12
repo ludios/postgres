@@ -15,16 +15,25 @@ Six features each add a rule for "may something be written behind this exchange?
 
 ## To do, behavior kept
 
-- `QueryExchange.parses` is pushed at most once per exchange; `Entry.owner` only recovers what the exchange knows (it prepared the entry or borrowed it).
-- `Result` and `Query.source` keep the whole Exchange for four fields of `.statement`. Also a bug: the results of a simple query with several statements share the exchange, so the first result's `statement.columns` are the last statement's.
 - Cancel of a sent query that is not the head: one hold from the deferred request until the cancel request settles, instead of two holds and a counter (`cancelling`). tests/queries.test.ts "Canceling …" around lines 780 to 960, and tests/simulate.ts, specify it.
-- One record where several variables encode one state: the pool's outage (`retries`, `failing_since`, `next_attempt`, `retry_timer`, `failure`, `rejected`: `retries > 0` exactly when `failing_since !== null`); type loading (`types_loaded`, `types_loading`, `types_error`, `types_failed`, plus `c.loading`; tests/simulate.ts sets `fetch_types: false`, so only the integration tests cover it); the pool's ending; the connection's close (`closed`, `closing`, `resolve_closing`, `destroyed`, `terminated`, `connection_error`, `close_reason`); a query exchange's retry (`retried`, `previous`, `original`) and what it does with a description (`describing`, `learn`, `verify`; `described` must stay as a phase, because a serial socket holds later queries until the described exchange is done).
+- One record where several variables encode one state: type loading (`types_loaded`, `types_loading`, `types_error`, `types_failed`, plus `c.loading`; tests/simulate.ts sets `fetch_types: false`, so only the integration tests cover it); the pool's ending; a query exchange's retry (`retried`, `previous`, `original`).
+- Wait for the other session's cancel work before the next two, which change `cancel()` in src/connection.ts.
 - `.describe()`: the DescribeJob closure, `c.describe()`'s promise and the three callbacks can go if DescribeExchange carries the Query. Honoring its signal is a separate change: the pool treats a describe as always pipelined, and `cancel()` in src/connection.ts must not hand a describe to `stop()` unchanged.
 - write() and described() both set `writing`, run user code, and read `withdrawn`. Share only that bookkeeping: write() settles its exchange itself when the socket closes (the exchange is not in `sent` yet), described() leaves that to onclose(), and described() must still end its exchange on the wire.
 - startup.ts: `attempt()` and `cancel()` both implement the timeout and settle-once. Their success conditions differ, and the gap in `upgrade()` where no one owns the socket belongs in src/socket.ts.
 - `scope()` in src/index.ts: a Scope class with a parent instead of the `above` and `outer` thunks.
 - Pure moves: src/index.ts into options, listen and transaction modules; src/pool.ts's Statements, Queue and monitoring; src/connection.ts's exchange types and row readers. New modules go directly in src/: package.json publishes only `/dist/*.js`.
 
+## Done
+
+- da02629d7464, c37723d0b1aa: `QueryExchange.prepares` replaces `QueryExchange.parses` and `Entry.owner`. `fresh` is still a second field for the entry before write() registers it.
+- 3a1d27e5bacc, 3a6aaac97e32: `Result` and `Query` hold `{ name, string, types, columns }`, not the exchange; each result of a simple query with several statements has its own columns in `.statement`.
+- 197912fd5f75: the pool's `outage` record.
+- 0ec95d6d76cd: the connection's `closing` is a `PromiseWithResolvers`.
+- 74f45e4b37bf, 41eec590e851: the docs about cursors.
+
 ## Not worth doing
 
-Merging pool.ts and connection.ts; one queue for `waiting`, `pending` and `sent`; a class per exchange kind; the whole connection as one state machine; turning the Connection closure into a class of the same size; one cursor mechanism (a pooled cursor would need a transaction of its own, and the server keeps a named portal until the transaction ends unless the client closes it); logical replication as a separate package (COPY BOTH and its walsender rules would stay in the connection).
+- One enum for what a query exchange does with a description (`describing`, `learn`, `verify`): fail() would need a special case for `learn`, and `described` must stay as a phase, because a serial socket holds later queries until the described exchange is done.
+- One state for the connection's close: a destroy() after Terminate was sent, with nothing in flight, still counts as an orderly close, so `destroyed` and `terminated` are separate facts.
+- Merging pool.ts and connection.ts; one queue for `waiting`, `pending` and `sent`; a class per exchange kind; the whole connection as one state machine; turning the Connection closure into a class of the same size; one cursor mechanism (a pooled cursor would need a transaction of its own, and the server keeps a named portal until the transaction ends unless the client closes it); logical replication as a separate package (COPY BOTH and its walsender rules would stay in the connection).
