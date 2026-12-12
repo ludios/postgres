@@ -108,36 +108,6 @@ class Stream extends EventEmitter {
 		void this.#read();
 	}
 
-	/**
-	 * Writes `data`, in pieces of at most `chunk` bytes.
-	 * @returns whether the caller may write more now; if not, it is to wait for "drain"
-	 */
-	write(data: Buffer) {
-		if (this.#closed) {
-			return false;
-		}
-
-		for (let i = 0; i < data.length; i += chunk) {
-			this.#pending++;
-			this.#writer.write(data.subarray(i, i + chunk)).then(this.#written, this.#fail);
-		}
-		return this.#pending < 16;
-	}
-
-	/** Writes `data`, if given, and then closes the socket's writing side. */
-	end(data?: Buffer) {
-		if (data) {
-			this.write(data);
-		}
-		this.#writer.close().catch(() => {});
-	}
-
-	destroy() {
-		this.destroyed = true;
-		this.#raw.close().catch(() => {});
-		this.#finish();
-	}
-
 	pause() {
 		this.#paused = true;
 	}
@@ -154,57 +124,8 @@ class Stream extends EventEmitter {
 
 	setNoDelay() {}
 
-	// The two handlers of each write's promise are fields, so that every write shares them
-	readonly #written = () => {
-		if (--this.#pending === 0) {
-			this.emit("drain");
-		}
-	};
-
-	readonly #fail = (error: unknown) => {
-		if (!this.#closed) {
-			this.emit("error", this.#handshake(error));
-		}
-		this.destroy();
-	};
-
 	#resumed() {
 		return new Promise<void>((r) => (this.#wake = r));
-	}
-
-	async #read() {
-		try {
-			while (true) {
-				if (this.#paused) {
-					await this.#resumed();
-				}
-				const { value, done } = await this.#reader.read();
-
-				if (done) {
-					break;
-				}
-
-				this.#answered = true;
-				this.emit("data", Buffer.from(value.buffer, value.byteOffset, value.byteLength));
-			}
-		} catch (error) {
-			if (!this.#closed) {
-				this.emit("error", this.#handshake(error));
-			}
-		}
-		this.#finish();
-	}
-
-	#finish() {
-		if (this.#closed) {
-			return;
-		}
-
-		if (!this.#answered && !this.destroyed) {
-			this.emit("error", this.#handshake());
-		}
-		this.#closed = true;
-		this.emit("close");
 	}
 
 	/**
@@ -231,5 +152,84 @@ class Stream extends EventEmitter {
 			),
 			{ cause: error },
 		);
+	}
+
+	#finish() {
+		if (this.#closed) {
+			return;
+		}
+
+		if (!this.#answered && !this.destroyed) {
+			this.emit("error", this.#handshake());
+		}
+		this.#closed = true;
+		this.emit("close");
+	}
+
+	destroy() {
+		this.destroyed = true;
+		this.#raw.close().catch(() => {});
+		this.#finish();
+	}
+
+	// The two handlers of each write's promise are fields, so that every write shares them
+	readonly #written = () => {
+		if (--this.#pending === 0) {
+			this.emit("drain");
+		}
+	};
+
+	readonly #fail = (error: unknown) => {
+		if (!this.#closed) {
+			this.emit("error", this.#handshake(error));
+		}
+		this.destroy();
+	};
+
+	/**
+	 * Writes `data`, in pieces of at most `chunk` bytes.
+	 * @returns whether the caller may write more now; if not, it is to wait for "drain"
+	 */
+	write(data: Buffer) {
+		if (this.#closed) {
+			return false;
+		}
+
+		for (let i = 0; i < data.length; i += chunk) {
+			this.#pending++;
+			this.#writer.write(data.subarray(i, i + chunk)).then(this.#written, this.#fail);
+		}
+		return this.#pending < 16;
+	}
+
+	/** Writes `data`, if given, and then closes the socket's writing side. */
+	end(data?: Buffer) {
+		if (data) {
+			this.write(data);
+		}
+		this.#writer.close().catch(() => {});
+	}
+
+	async #read() {
+		try {
+			while (true) {
+				if (this.#paused) {
+					await this.#resumed();
+				}
+				const { value, done } = await this.#reader.read();
+
+				if (done) {
+					break;
+				}
+
+				this.#answered = true;
+				this.emit("data", Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+			}
+		} catch (error) {
+			if (!this.#closed) {
+				this.emit("error", this.#handshake(error));
+			}
+		}
+		this.#finish();
 	}
 }
