@@ -662,6 +662,21 @@ test("A query that waits for its statement's description binds the statement tha
 	expect([renamed, renamed_to, x]).toEqual([222, name + "_", 111]);
 });
 
+test("Two connections whose server both refuse a statement's name rename the statement once", async () => {
+	await using sql = postgres({ ...options, max: 3, prepare: true });
+	using one = await sql.reserve();
+	using two = await sql.reserve();
+	using three = await sql.reserve();
+	const query = (sql: ISql, value: number) => sql`select ${value}::int as x`,
+		{ name } = (await query(three, 0)).statement;
+	await one.unsafe('prepare "' + name + '" as select 0');
+	await two.unsafe('prepare "' + name + '" as select 0');
+	// Both write their Parse of `name` before either gets its 42P05
+	const [[{ x: first }], [{ x: second }]] = await Promise.all([query(one, 111), query(two, 222)]),
+		renamed_to = (await query(three, 0)).statement.name;
+	expect([first, second, renamed_to]).toEqual([111, 222, name + "_"]);
+});
+
 test("A statement whose Parse failed behind a query that left a transaction open is prepared again when used", async () => {
 	await using sql = postgres({ ...options, max: 2, prepare: true });
 	// Holds one of the two connections, so that every query below runs on the other

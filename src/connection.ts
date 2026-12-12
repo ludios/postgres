@@ -2110,22 +2110,29 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			settle_error(x, error);
 			return;
 		}
-		const { entry } = x,
-			parsing = unparsed(x);
+		const { entry } = x;
 
-		if (error.code === "42P05" && x.statement.name && parsing) {
-			const name = x.statement.name;
-			x.statement.name += "_";
+		if (unparsed(x)) {
+			if (error.code !== "42P05") {
+				settle_error(x, error);
+				return;
+			}
+			// The server refused the name that `x` parsed, its entry's. The pool's name for the
+			// statement is another one already, if a connection that also got 42P05 has renamed it.
+			const { name } = x.entry;
+			if (x.statement.name === name) {
+				x.statement.name += "_";
+			}
 			again_or_fail(
 				x,
 				error,
-				"prepared statement {name} already exists on connection {id} to {target}; retrying the query under another name (behind a pooler that shares server connections, set prepare: false)",
+				"prepared statement {name} already exists on connection {id} to {target}; retrying the query, and preparing its statement under another name from now on (behind a pooler that shares server connections, set prepare: false)",
 				name,
 			);
 			return;
 		}
 
-		if (!entry || parsing) {
+		if (!entry) {
 			settle_error(x, error);
 			return;
 		}
