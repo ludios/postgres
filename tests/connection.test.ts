@@ -1617,6 +1617,32 @@ test("Connection attempts that fail together count as one failure in a row", asy
 	expect([codes, retries, x]).toEqual([Array(4).fill("DOWN"), [1], 1]);
 }, 3000);
 
+test("A query that waits for a new connection goes on a busy one once the attempt to open it fails", async () => {
+	let sockets = 0;
+	await using sql = postgres({
+		...options,
+		max: 2,
+		queue_timeout: 0.2,
+		backoff: 60,
+		socket: async () => {
+			if (++sockets > 1) {
+				await delay(20);
+				throw Object.assign(new Error("down"), { code: "DOWN" });
+			}
+			return net.connect(pg_port, "localhost");
+		},
+	});
+	await sql`select 1`;
+	const [, queued] = await Promise.all([
+		sql`select pg_sleep(0.5)`,
+		sql`select 1 as x`.then(
+			([{ x }]) => x,
+			(e) => e.code,
+		),
+	]);
+	expect([queued, sockets]).toEqual([1, 2]);
+}, 3000);
+
 test("Errors from fast failures are separate objects for each query", async () => {
 	await using sql = postgres({ ...options, port: 1 });
 	const errors = [];
