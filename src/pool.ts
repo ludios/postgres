@@ -224,7 +224,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 	const { setTimeout, clearTimeout, now } = options.timers,
 		statements = Statements(options.scheduler),
 		connections = new Set<Pooled>(),
-		waiting = Queue<Job>(queue_emptied),
+		waiting = new Queue<Job>(queue_emptied),
 		events = {
 			parser: types.parser,
 			decoder: types.decoder,
@@ -1802,66 +1802,74 @@ function ended(lease: Lease) {
 /** How a Queue emptied: by shift() (an element was handed out), by take(), or by remove() */
 export type Emptied = "served" | "taken" | "removed";
 
-/**
- * A FIFO queue of T, whose shift() is O(1)
- * @param onempty - called whenever shift(), take() or remove() empties the queue, with which of them did
- */
-export function Queue<T>(onempty: (how: Emptied) => void = () => {}) {
+/** A FIFO queue of T, whose shift() is O(1) */
+export class Queue<T> {
+	readonly #onempty: (how: Emptied) => void;
 	// Shifted slots are cleared, so that the queue does not keep what it gave out
-	let xs: (T | undefined)[] = [],
-		head = 0;
+	#xs: (T | undefined)[] = [];
+	#head = 0;
 
-	return {
-		get length() {
-			return xs.length - head;
-		},
-		push(x: T) {
-			xs.push(x);
-		},
-		/** @returns the first element, or undefined if the queue is empty */
-		peek: () => xs[head],
-		/** @returns the first element, which the queue drops; throws if the queue is empty */
-		shift() {
-			const x = xs[head];
-			if (x === undefined) {
-				throw new Error("Bug: shift() of an empty Queue");
-			}
-			xs[head++] = undefined;
-			if (head === xs.length) {
-				xs = [];
-				head = 0;
-				onempty("served");
-			} else if (head > 1024 && head * 2 > xs.length) {
-				xs = xs.slice(head);
-				head = 0;
-			}
-			return x;
-		},
-		take() {
-			const all = xs.slice(head).filter((x): x is T => x !== undefined);
-			xs = [];
-			head = 0;
-			if (all.length) {
-				onempty("taken");
-			}
-			return all;
-		},
-		remove(fn: (x: T) => boolean) {
-			for (let i = head; i < xs.length; i++) {
-				const x = xs[i];
-				if (x !== undefined && fn(x)) {
-					xs.splice(i, 1);
-					if (head === xs.length) {
-						xs = [];
-						head = 0;
-						onempty("removed");
-					}
-					return true;
+	/** @param onempty - called whenever shift(), take() or remove() empties the queue, with which of them did */
+	constructor(onempty: (how: Emptied) => void = () => {}) {
+		this.#onempty = onempty;
+	}
+
+	get length() {
+		return this.#xs.length - this.#head;
+	}
+
+	push(x: T) {
+		this.#xs.push(x);
+	}
+
+	/** @returns the first element, or undefined if the queue is empty */
+	peek() {
+		return this.#xs[this.#head];
+	}
+
+	/** @returns the first element, which the queue drops; throws if the queue is empty */
+	shift() {
+		const x = this.#xs[this.#head];
+		if (x === undefined) {
+			throw new Error("Bug: shift() of an empty Queue");
+		}
+		this.#xs[this.#head++] = undefined;
+		if (this.#head === this.#xs.length) {
+			this.#xs = [];
+			this.#head = 0;
+			this.#onempty("served");
+		} else if (this.#head > 1024 && this.#head * 2 > this.#xs.length) {
+			this.#xs = this.#xs.slice(this.#head);
+			this.#head = 0;
+		}
+		return x;
+	}
+
+	take() {
+		const all = this.#xs.slice(this.#head).filter((x): x is T => x !== undefined);
+		this.#xs = [];
+		this.#head = 0;
+		if (all.length) {
+			this.#onempty("taken");
+		}
+		return all;
+	}
+
+	remove(fn: (x: T) => boolean) {
+		for (let i = this.#head; i < this.#xs.length; i++) {
+			const x = this.#xs[i];
+			if (x !== undefined && fn(x)) {
+				this.#xs.splice(i, 1);
+				if (this.#head === this.#xs.length) {
+					this.#xs = [];
+					this.#head = 0;
+					this.#onempty("removed");
 				}
+				return true;
 			}
-			return false;
-		},
-	};
+		}
+		return false;
+	}
 }
 
 const limit = 2000;

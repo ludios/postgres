@@ -15,7 +15,7 @@ const bun = (globalThis as { Bun?: { gc: (full: boolean) => void } }).Bun,
 	gc = bun ? () => bun.gc(true) : exposed_gc();
 
 test("Queue hands items back in order across compaction", async () => {
-	const q = Queue(),
+	const q = new Queue(),
 		out = [];
 	for (let i = 0; i < 5000; i++) {
 		q.push(i);
@@ -30,7 +30,7 @@ test("Queue hands items back in order across compaction", async () => {
 });
 
 test("Queue removes, peeks and takes what is left", async () => {
-	const q = Queue();
+	const q = new Queue();
 	[1, 2, 3, 4].forEach((x) => q.push(x));
 	q.shift();
 	const removed = q.remove((x) => x === 3),
@@ -40,7 +40,7 @@ test("Queue removes, peeks and takes what is left", async () => {
 
 test("Queue shifts a long queue in linear time", async () => {
 	const time = (n: number) => {
-		const q = Queue();
+		const q = new Queue();
 		for (let i = 0; i < n; i++) {
 			q.push({ i });
 		}
@@ -58,7 +58,7 @@ test("Queue shifts a long queue in linear time", async () => {
 });
 
 test("Queue stays small when items cycle through it without it ever draining (#747)", async () => {
-	const q = Queue();
+	const q = new Queue();
 	q.push("a");
 	q.push("b");
 	q.push("c");
@@ -119,7 +119,7 @@ const operation: fc.Arbitrary<Operation> = fc.oneof(
  *   the length after it, and shift_many() the items it shifted (no more than the queue had)
  */
 function compared(ops: Operation[]) {
-	const queue = Queue<number>(),
+	const queue = new Queue<number>(),
 		model: number[] = [],
 		got: unknown[] = [],
 		want: unknown[] = [];
@@ -188,7 +188,7 @@ test("Queue gives what a plain array gives, for any pushes, shifts, peeks, remov
 
 test("Queue says how it emptied (served, taken or removed), and not when take() finds nothing", async () => {
 	const how: string[] = [],
-		q = Queue<number>((x) => how.push(x));
+		q = new Queue<number>((x) => how.push(x));
 	q.push(1);
 	q.shift();
 	q.push(2);
