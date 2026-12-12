@@ -1157,7 +1157,7 @@ const sql = postgres('postgres://username:password@host:port/database', {
   connect_timeout      : 30,            // Connect timeout in seconds
   queue_timeout        : 0,             // Seconds a query may wait for a connection, 0 for no limit
   keep_alive           : 60,            // TCP keep-alive in seconds, 0 or null for none
-  backoff              : fn,            // Seconds to wait before reconnecting, given the attempt
+  backoff              : fn,            // Seconds to wait before reconnecting, given how many attempts failed in a row
   prepare              : true,          // Automatic creation of prepared statements
   infer                : false,         // true types parameters from JS values, as v3 did
   types                : [],            // Array of custom types, see more below

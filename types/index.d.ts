@@ -249,7 +249,7 @@ declare namespace postgres {
 		connect_timeout?: number | null | false | undefined;
 		/** Seconds a connection lives at most; a function gives a number per connection; 0, null or false for no limit @default 30 to 60 minutes */
 		max_lifetime?: number | null | false | (() => number) | undefined;
-		/** Seconds before reconnecting after a failure; a function of the number of attempts @default exponential */
+		/** Seconds before the next attempt to connect after a failed one; a function of how many attempts have failed in a row, where attempts that were in progress together count as one @default exponential */
 		backoff?: boolean | number | ((attempts: number) => number) | undefined;
 		/** Seconds of TCP keep-alive; 0 or null for none @default 60 */
 		keep_alive?: number | null | false | undefined;

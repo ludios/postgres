@@ -212,7 +212,8 @@ type Named = Statement & { key: string };
 /**
  * @param backoff - the `backoff` option: a function of how many attempts have failed in a row, or
  *   the seconds to wait, or false for no wait
- * @param retries - how many attempts have failed in a row
+ * @param retries - how many attempts have failed in a row (the pool counts attempts that were in
+ *   progress together as one)
  * @returns how many seconds to wait before the next attempt
  */
 export function backoff_seconds(backoff: Options["backoff"], retries: number) {
@@ -949,9 +950,12 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 
 	/**
 	 * Records that an attempt to get a connection that takes queries failed: begins an outage if the
-	 * pool isn't in one, counts the failure if it is one more in a row (see `Outage.retrying`), and
-	 * rejects the waiting jobs if nothing is left that could serve them.
-	 * @param error - what the attempt failed with
+	 * pool isn't in one, and counts the failure if it is one more in a row (see `Outage.retrying`).
+	 * Rejects the waiting jobs with a copy of `error` if every connection is leased, no attempt is in
+	 * progress, and either the pool is ending or the failures don't look transient any more (see
+	 * `Outage.failure`); otherwise the jobs go on waiting.
+	 * @param error - what the attempt to connect failed with, or what closed a connection that was
+	 *   waiting for the pool's types
 	 */
 	function attempted(error: Failure) {
 		const current = (outage ??= {
@@ -968,7 +972,9 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 		if (counted) {
 			current.retrying = false;
 			current.attempts++;
-			current.next_attempt = now() + 1000 * backoff_seconds(options.backoff, current.attempts);
+			// The delay runs from when `backoff` returns
+			const delay_s = backoff_seconds(options.backoff, current.attempts);
+			current.next_attempt = now() + 1000 * delay_s;
 		}
 		const delay_ms = Math.max(0, Math.round(current.next_attempt - now()));
 
@@ -991,7 +997,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 				"connecting to {target} failed (" +
 					(counted
 						? "{retries} in a row)"
-						: "an attempt begun before the latest failure; still {retries} in a row)") +
+						: "an attempt begun before the latest counted failure; still {retries} in a row)") +
 					rejections +
 					(left
 						? "; next attempt in {delay} ms ({waiting} waiting)"
