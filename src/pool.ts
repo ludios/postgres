@@ -222,7 +222,7 @@ export function backoff_seconds(backoff: Options["backoff"], retries: number) {
 
 export function Pool(options: Options, types: ReturnType<typeof Types>) {
 	const { setTimeout, clearTimeout, now } = options.timers,
-		statements = Statements(options.scheduler),
+		statements = new Statements(options.scheduler),
 		connections = new Set<Pooled>(),
 		waiting = new Queue<Job>(queue_emptied),
 		events = {
@@ -1931,53 +1931,57 @@ function opens(text: string) {
 	return false;
 }
 
-function Statements(scheduler: boolean) {
-	const prefix = Math.random().toString(36).slice(2, 10),
-		map = new Map<string, Named>(),
-		templates = new WeakMap<TemplateStringsArray | string[], Map<string, Statement>>();
+/** A pool's statements: the cache of its prepared statements, and what its scheduler knows of each text */
+class Statements {
+	readonly #scheduler: boolean;
+	readonly #prefix = Math.random().toString(36).slice(2, 10);
+	readonly #map = new Map<string, Named>();
+	readonly #templates = new WeakMap<TemplateStringsArray | string[], Map<string, Statement>>();
+	#counter = 1;
+	#clock = 0;
+	readonly #texts = new Map<string, Known>();
 
-	let counter = 1,
-		clock = 0;
+	/** @param scheduler - whether the pool's scheduler is on, so that every statement has a cost record */
+	constructor(scheduler: boolean) {
+		this.#scheduler = scheduler;
+	}
 
-	const texts = new Map<string, Known>();
-
-	return { get, clear, known };
-
-	function known(text: string) {
-		let x = texts.get(text);
+	known(text: string) {
+		let x = this.#texts.get(text);
 		if (x) {
 			return x;
 		}
 
-		texts.set(text, (x = { text, est: undefined, alone: undefined }));
-		if (texts.size > limit) {
-			for (const oldest of texts.keys()) {
-				texts.delete(oldest);
+		this.#texts.set(text, (x = { text, est: undefined, alone: undefined }));
+		if (this.#texts.size > limit) {
+			for (const oldest of this.#texts.keys()) {
+				this.#texts.delete(oldest);
 				break;
 			}
 		}
 		return x;
 	}
 
-	function get(built: Built, prepare: boolean) {
+	get(built: Built, prepare: boolean) {
 		if (!prepare) {
-			return unnamed(built.text);
+			return this.#unnamed(built.text);
 		}
 
-		const tagged = !built.dynamic && (templates.get(built.strings) || set(built.strings)),
+		const tagged =
+				!built.dynamic && (this.#templates.get(built.strings) || this.#set(built.strings)),
 			cached = tagged && tagged.get(built.types);
 
 		if (cached && cached.live) {
-			cached.used = clock++;
+			cached.used = this.#clock++;
 			return cached;
 		}
 
 		const key = built.types + "\0" + built.text;
-		let statement = map.get(key);
+		let statement = this.#map.get(key);
 		if (statement) {
-			statement.used = clock++;
+			statement.used = this.#clock++;
 		} else {
-			statement = add(key, built.text);
+			statement = this.#add(key, built.text);
 		}
 		if (tagged) {
 			tagged.set(built.types, statement);
@@ -1985,7 +1989,7 @@ function Statements(scheduler: boolean) {
 		return statement;
 	}
 
-	function unnamed(text: string): Statement {
+	#unnamed(text: string): Statement {
 		return {
 			key: null,
 			live: false,
@@ -1995,51 +1999,51 @@ function Statements(scheduler: boolean) {
 			shape: undefined,
 			version: 0,
 			used: 0,
-			cost: scheduler ? known(text) : null,
+			cost: this.#scheduler ? this.known(text) : null,
 		};
 	}
 
-	function add(key: string, text: string) {
+	#add(key: string, text: string) {
 		const statement: Named = {
 			key,
 			live: true,
-			name: prefix + counter++,
+			name: this.#prefix + this.#counter++,
 			text,
 			ends: undefined,
 			shape: undefined,
 			version: 0,
-			used: clock++,
+			used: this.#clock++,
 			cost: { est: undefined },
 			alone: undefined,
 		};
-		map.set(key, statement);
-		if (map.size > limit) {
-			evict();
+		this.#map.set(key, statement);
+		if (this.#map.size > limit) {
+			this.#evict();
 		}
 		return statement;
 	}
 
-	function evict() {
+	#evict() {
 		let oldest: Named | undefined;
-		for (const x of map.values()) {
+		for (const x of this.#map.values()) {
 			if (oldest === undefined || x.used < oldest.used) {
 				oldest = x;
 			}
 		}
 		if (oldest !== undefined) {
 			oldest.live = false;
-			map.delete(oldest.key);
+			this.#map.delete(oldest.key);
 		}
 	}
 
-	function set(strings: TemplateStringsArray | string[]) {
+	#set(strings: TemplateStringsArray | string[]) {
 		const x = new Map<string, Statement>();
-		templates.set(strings, x);
+		this.#templates.set(strings, x);
 		return x;
 	}
 
-	function clear() {
-		map.forEach((x) => (x.live = false));
-		map.clear();
+	clear() {
+		this.#map.forEach((x) => (x.live = false));
+		this.#map.clear();
 	}
 }
