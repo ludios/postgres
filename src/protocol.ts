@@ -349,19 +349,6 @@ export class Frames {
 		this.#onerror = onerror;
 	}
 
-	/**
-	 * Takes a chunk that the socket read, and hands over every message that is whole by now, unless
-	 * the Frames is paused.
-	 */
-	push(x: Buffer) {
-		if (this.#broken) {
-			return;
-		}
-
-		this.#chunks.push(this.#shared && (this.#paused || this.#owning) ? this.#copy(x) : x);
-		this.#pump();
-	}
-
 	get paused() {
 		return this.#paused;
 	}
@@ -372,29 +359,6 @@ export class Frames {
 	 */
 	owns(x: Buffer) {
 		return !this.#shared || this.#owned.has(x);
-	}
-
-	/**
-	 * @param x - whether to copy, from now on, each chunk that the socket reuses, so that the
-	 *   messages handed over may be kept as they are; true also copies the chunks that wait unread
-	 */
-	own(x: boolean) {
-		this.#owning = x;
-		if (x) {
-			this.#settle();
-		}
-	}
-
-	/** Stops handing over messages until resume(); the chunks pushed meanwhile wait. */
-	pause() {
-		this.#paused = true;
-		this.#settle();
-	}
-
-	/** Hands over the messages that waited, before it returns, and those that come after. */
-	resume() {
-		this.#paused = false;
-		this.#pump();
 	}
 
 	/** @returns a copy of `x`, which the Frames owns */
@@ -421,33 +385,21 @@ export class Frames {
 		}
 	}
 
-	/** Hands over messages until none is whole, or the Frames is paused or broken. */
-	#pump() {
-		if (this.#running) {
-			return;
+	/**
+	 * @param x - whether to copy, from now on, each chunk that the socket reuses, so that the
+	 *   messages handed over may be kept as they are; true also copies the chunks that wait unread
+	 */
+	own(x: boolean) {
+		this.#owning = x;
+		if (x) {
+			this.#settle();
 		}
+	}
 
-		this.#running = true;
-		try {
-			while (true) {
-				// onframe() may pause, and a bad length breaks
-				if (this.#broken || this.#paused) {
-					break;
-				}
-				const chunk =
-					this.#data !== null && this.#at < this.#data.length ? this.#data : this.#next();
-				if (chunk === null) {
-					break;
-				}
-				if (this.#part !== null) {
-					this.#fill(chunk, this.#part);
-				} else {
-					this.#frame(chunk);
-				}
-			}
-		} finally {
-			this.#running = false;
-		}
+	/** Stops handing over messages until resume(); the chunks pushed meanwhile wait. */
+	pause() {
+		this.#paused = true;
+		this.#settle();
 	}
 
 	/**
@@ -481,6 +433,17 @@ export class Frames {
 		return this.#data;
 	}
 
+	/** Starts a partial frame of `length` bytes with the rest of `chunk` */
+	#start(chunk: Buffer, length: number) {
+		const x = Buffer.allocUnsafe(length);
+		this.#part = x;
+		if (this.#shared) {
+			this.#owned.add(x);
+		}
+		this.#filled = chunk.copy(x, 0, this.#at);
+		this.#at = chunk.length;
+	}
+
 	/**
 	 * Reads the frame at `#at` of `chunk` (the current `#data`), if the chunk holds it whole; else
 	 * starts a partial frame with the rest of the chunk.
@@ -506,15 +469,10 @@ export class Frames {
 		this.#onframe(chunk[begin], chunk, begin, end);
 	}
 
-	/** Starts a partial frame of `length` bytes with the rest of `chunk` */
-	#start(chunk: Buffer, length: number) {
-		const x = Buffer.allocUnsafe(length);
-		this.#part = x;
-		if (this.#shared) {
-			this.#owned.add(x);
-		}
-		this.#filled = chunk.copy(x, 0, this.#at);
-		this.#at = chunk.length;
+	/** Reads whole frame `x`, the current `#part` */
+	#done(x: Buffer) {
+		this.#part = null;
+		this.#onframe(x[0], x, 0, x.length);
 	}
 
 	/**
@@ -549,10 +507,52 @@ export class Frames {
 		this.#done(x);
 	}
 
-	/** Reads whole frame `x`, the current `#part` */
-	#done(x: Buffer) {
-		this.#part = null;
-		this.#onframe(x[0], x, 0, x.length);
+	/** Hands over messages until none is whole, or the Frames is paused or broken. */
+	#pump() {
+		if (this.#running) {
+			return;
+		}
+
+		this.#running = true;
+		try {
+			while (true) {
+				// onframe() may pause, and a bad length breaks
+				if (this.#broken || this.#paused) {
+					break;
+				}
+				const chunk =
+					this.#data !== null && this.#at < this.#data.length ? this.#data : this.#next();
+				if (chunk === null) {
+					break;
+				}
+				if (this.#part !== null) {
+					this.#fill(chunk, this.#part);
+				} else {
+					this.#frame(chunk);
+				}
+			}
+		} finally {
+			this.#running = false;
+		}
+	}
+
+	/**
+	 * Takes a chunk that the socket read, and hands over every message that is whole by now, unless
+	 * the Frames is paused.
+	 */
+	push(x: Buffer) {
+		if (this.#broken) {
+			return;
+		}
+
+		this.#chunks.push(this.#shared && (this.#paused || this.#owning) ? this.#copy(x) : x);
+		this.#pump();
+	}
+
+	/** Hands over the messages that waited, before it returns, and those that come after. */
+	resume() {
+		this.#paused = false;
+		this.#pump();
 	}
 }
 
