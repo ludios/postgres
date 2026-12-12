@@ -1799,8 +1799,11 @@ function ended(lease: Lease) {
 /** How a Queue emptied: by shift() (an element was handed out), by take(), or by remove() */
 export type Emptied = "served" | "taken" | "removed";
 
-/** A FIFO queue of T, whose shift() is O(1) */
-export class Queue<T> {
+/**
+ * A FIFO queue of T, whose shift() is O(1). An element is never undefined, which marks an emptied
+ * slot.
+ */
+export class Queue<T extends {}> {
 	readonly #onempty: (how: Emptied) => void;
 	// Shifted slots are cleared, so that the queue does not keep what it gave out
 	#xs: (T | undefined)[] = [];
@@ -1842,6 +1845,7 @@ export class Queue<T> {
 		return x;
 	}
 
+	/** @returns every element, in order; the queue drops them all */
 	take() {
 		const all = this.#xs.slice(this.#head).filter((x): x is T => x !== undefined);
 		this.#xs = [];
@@ -1852,6 +1856,10 @@ export class Queue<T> {
 		return all;
 	}
 
+	/**
+	 * Drops the first element that `fn` returns true for.
+	 * @returns whether there was one
+	 */
 	remove(fn: (x: T) => boolean) {
 		for (let i = this.#head; i < this.#xs.length; i++) {
 			const x = this.#xs[i];
@@ -1938,11 +1946,18 @@ class Statements {
 	#clock = 0;
 	readonly #texts = new Map<string, Known>();
 
-	/** @param scheduler - whether the pool's scheduler is on, so that every statement has a cost record */
+	/**
+	 * @param scheduler - whether the pool's scheduler is on, so that an unnamed statement has the
+	 *   cost of its text
+	 */
 	constructor(scheduler: boolean) {
 		this.#scheduler = scheduler;
 	}
 
+	/**
+	 * @returns what the scheduler knows of `text`: one record for each text, which this makes if
+	 *   there is none
+	 */
 	known(text: string) {
 		let x = this.#texts.get(text);
 		if (x) {
@@ -1959,6 +1974,12 @@ class Statements {
 		return x;
 	}
 
+	/**
+	 * @param built - a query as built: its text and parameter types
+	 * @param prepare - whether the query runs as a prepared statement
+	 * @returns the statement for the query: the cache's entry for its text and parameter types, which
+	 *   this makes if there is none; or, without `prepare`, a new unnamed statement
+	 */
 	get(built: Built, prepare: boolean) {
 		if (!prepare) {
 			return this.#unnamed(built.text);
@@ -2039,6 +2060,7 @@ class Statements {
 		return x;
 	}
 
+	/** Empties the cache of prepared statements; the pool calls this once it has no connection left. */
 	clear() {
 		this.#map.forEach((x) => (x.live = false));
 		this.#map.clear();

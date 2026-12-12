@@ -1,20 +1,31 @@
-/** Writes the messages of the protocol into a buffer, which take() hands over */
+/**
+ * Writes the messages of the protocol into a buffer, which take() hands over. Each method that
+ * writes returns the Writer, so that the calls chain.
+ */
 export class Writer {
+	/** How many bytes a new buffer has */
 	readonly #size: number;
 	#b: Buffer<ArrayBuffer>;
+	/** How many bytes of `#b` are written, which is where the next byte goes */
 	#i = 0;
+	/** Where the message that is being written starts in `#b` */
 	#at = 0;
 
-	/** @param size - how many bytes the buffer starts with, and starts with again once take() has handed it over */
+	/** @param size - how many bytes the buffer starts with, and a buffer that replaces it in take() */
 	constructor(size = 16384) {
 		this.#size = size;
 		this.#b = Buffer.allocUnsafe(size);
 	}
 
+	/** How many bytes are written and not taken */
 	get length() {
 		return this.#i;
 	}
 
+	/**
+	 * Starts a message, and leaves room for its length, which end() writes.
+	 * @param x - the message's type byte
+	 */
 	type(x: number) {
 		this.#fit(5);
 		this.#at = this.#i;
@@ -23,6 +34,10 @@ export class Writer {
 		return this;
 	}
 
+	/**
+	 * Starts a message without a type byte (a startup, an SSL or a cancel request), and leaves room
+	 * for its length, which end_untyped() writes.
+	 */
 	untyped() {
 		this.#fit(4);
 		this.#at = this.#i;
@@ -30,16 +45,19 @@ export class Writer {
 		return this;
 	}
 
+	/** Ends the message that type() started: writes its length. */
 	end() {
 		this.#b.writeInt32BE(this.#i - this.#at - 1, this.#at + 1);
 		return this;
 	}
 
+	/** Ends the message that untyped() started: writes its length. */
 	end_untyped() {
 		this.#b.writeInt32BE(this.#i - this.#at, this.#at);
 		return this;
 	}
 
+	/** Writes `x` in UTF-8, and a zero byte after it. */
 	str(x: string) {
 		this.#fit(x.length * 3 + 1);
 		this.#i += this.#b.write(x, this.#i);
@@ -47,6 +65,7 @@ export class Writer {
 		return this;
 	}
 
+	/** Writes `x` (a string in UTF-8) with nothing before or after it. */
 	bytes(x: string | Uint8Array) {
 		if (typeof x === "string") {
 			this.#fit(x.length * 3);
@@ -59,6 +78,10 @@ export class Writer {
 		return this;
 	}
 
+	/**
+	 * Writes a parameter: the length of `x` in bytes and then `x`, or the length -1 alone for null
+	 * and undefined.
+	 */
 	value(x: Value) {
 		if (x === null || x === undefined) {
 			return this.i32(-1);
@@ -97,11 +120,19 @@ export class Writer {
 		return this;
 	}
 
+	/**
+	 * Drops what was written after the first `n` bytes.
+	 * @param n - what `length` was at some time since the last take()
+	 */
 	truncate(n: number) {
 		this.#i = n;
 		return this;
 	}
 
+	/**
+	 * @returns the bytes written since the last take(), which the caller may keep: a copy, if they
+	 *   are fewer than 4096; otherwise the buffer itself, which the Writer replaces with a new one
+	 */
 	take() {
 		const out =
 			this.#i < 4096 ? Buffer.from(this.#b.subarray(0, this.#i)) : this.#b.subarray(0, this.#i);
@@ -112,6 +143,7 @@ export class Writer {
 		return out;
 	}
 
+	/** Makes room for `n` more bytes, in a larger buffer if `#b` is too small. */
 	#fit(n: number) {
 		if (this.#b.length - this.#i >= n) {
 			return;
@@ -278,15 +310,26 @@ export class Frames {
 	readonly #onframe: (type: number, x: Buffer, start: number, end: number) => void;
 	readonly #shared: boolean;
 	readonly #onerror: ((error: Error) => void) | null;
+	/** The chunks pushed that are not read yet */
 	readonly #chunks: Buffer[] = [];
+	/** The buffers that the Frames allocated itself, which the socket therefore doesn't reuse */
 	readonly #owned = new WeakSet();
+	/** The chunk that is being read, from `#at` on; null before the first */
 	#data: Buffer | null = null;
+	/** Whether own() asked for a copy of every chunk that the socket reuses */
 	#owning = false;
 	#at = 0;
+	/**
+	 * The message that spans chunks and is being put together, or (5 bytes long) its header; else
+	 * null
+	 */
 	#part: Buffer | null = null;
+	/** How many bytes of `#part` are filled */
 	#filled = 0;
 	#paused = false;
+	/** Whether #pump() is running, which `onframe` may call again through push() or resume() */
 	#running = false;
+	/** Whether a message had an invalid length, after which nothing more is read */
 	#broken = false;
 
 	/**
@@ -306,6 +349,10 @@ export class Frames {
 		this.#onerror = onerror;
 	}
 
+	/**
+	 * Takes a chunk that the socket read, and hands over every message that is whole by now, unless
+	 * the Frames is paused.
+	 */
 	push(x: Buffer) {
 		if (this.#broken) {
 			return;
@@ -319,10 +366,18 @@ export class Frames {
 		return this.#paused;
 	}
 
+	/**
+	 * @param x - a buffer that `onframe` was called with
+	 * @returns whether the socket does not reuse `x`, so that a message in it may be kept as it is
+	 */
 	owns(x: Buffer) {
 		return !this.#shared || this.#owned.has(x);
 	}
 
+	/**
+	 * @param x - whether to copy, from now on, each chunk that the socket reuses, so that the
+	 *   messages handed over may be kept as they are; true also copies the chunks that wait unread
+	 */
 	own(x: boolean) {
 		this.#owning = x;
 		if (x) {
@@ -330,22 +385,26 @@ export class Frames {
 		}
 	}
 
+	/** Stops handing over messages until resume(); the chunks pushed meanwhile wait. */
 	pause() {
 		this.#paused = true;
 		this.#settle();
 	}
 
+	/** Hands over the messages that waited, before it returns, and those that come after. */
 	resume() {
 		this.#paused = false;
 		this.#pump();
 	}
 
+	/** @returns a copy of `x`, which the Frames owns */
 	#copy(x: Buffer) {
 		const copy = Buffer.from(x);
 		this.#owned.add(copy);
 		return copy;
 	}
 
+	/** Copies what waits unread and is the socket's to reuse: the rest of `#data`, and `#chunks`. */
 	#settle() {
 		if (!this.#shared) {
 			return;
@@ -362,6 +421,7 @@ export class Frames {
 		}
 	}
 
+	/** Hands over messages until none is whole, or the Frames is paused or broken. */
 	#pump() {
 		if (this.#running) {
 			return;
@@ -390,6 +450,11 @@ export class Frames {
 		}
 	}
 
+	/**
+	 * @param length - the length that a message's header gives
+	 * @returns whether the length is invalid. If it is, the Frames is broken from now on: it drops
+	 *   what it holds, and calls `onerror`.
+	 */
 	#invalid(length: number) {
 		if (length >= 4 && length <= largest) {
 			return false;
@@ -409,7 +474,7 @@ export class Frames {
 		return true;
 	}
 
-	/** @returns the next chunk, which becomes `data`, read from its start; or null if none waits */
+	/** @returns the next chunk, which becomes `#data`, read from its start; or null if none waits */
 	#next() {
 		this.#data = this.#chunks.shift() ?? null;
 		this.#at = 0;
@@ -417,7 +482,7 @@ export class Frames {
 	}
 
 	/**
-	 * Reads the frame at `at` of `chunk` (the current `data`), if the chunk holds it whole; else
+	 * Reads the frame at `#at` of `chunk` (the current `#data`), if the chunk holds it whole; else
 	 * starts a partial frame with the rest of the chunk.
 	 */
 	#frame(chunk: Buffer) {
@@ -453,7 +518,7 @@ export class Frames {
 	}
 
 	/**
-	 * Fills partial frame `x` (the current `part`) from `chunk` (the current `data`), and reads the
+	 * Fills partial frame `x` (the current `#part`) from `chunk` (the current `#data`), and reads the
 	 * frame once it is whole. A partial frame of 5 bytes is a header, which gives the frame's length.
 	 */
 	#fill(chunk: Buffer, x: Buffer) {
@@ -484,7 +549,7 @@ export class Frames {
 		this.#done(x);
 	}
 
-	/** Reads whole frame `x`, the current `part` */
+	/** Reads whole frame `x`, the current `#part` */
 	#done(x: Buffer) {
 		this.#part = null;
 		this.#onframe(x[0], x, 0, x.length);
