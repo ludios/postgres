@@ -322,6 +322,28 @@ test("Canceling a copy to stdout whose readable was destroyed in a transaction s
 	expect([error.code, x]).toEqual(["25P02", 1]);
 });
 
+test("Queries that wait for a connection that is opening, while the other connection is in a COPY, run", async () => {
+	await using sql = postgres({ ...options, max: 2, idle_timeout: null });
+	await sql`create table copied_while_opening (x int)`;
+	const writable = await sql`copy copied_while_opening from stdin`.writable();
+	// The first makes the pool open the second connection, which both wait for
+	const outcomes = await Promise.all(
+		[sql`select 1 as x`, sql`select 2 as x`].map((q) =>
+			q.then(
+				(x) => x[0].x,
+				(e) => e.code,
+			),
+		),
+	);
+	await new Promise((resolve, reject) => {
+		writable.on("finish", resolve);
+		writable.on("error", reject);
+		writable.end();
+	});
+	await sql`drop table copied_while_opening`;
+	expect(outcomes).toEqual([1, 2]);
+});
+
 test("A query is not queued behind a copy to stdout that nobody reads", async () => {
 	await using sql = postgres({ ...options, max: 2 });
 	using reserved = await sql.reserve();

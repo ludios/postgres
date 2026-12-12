@@ -505,12 +505,13 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 		grow();
 	}
 
+	/**
+	 * @returns whether `job`, a query or a describe that can't go now, must fail with
+	 *   COPY_IN_PROGRESS: every connection is in a COPY that takes data from a stream, and the pool
+	 *   can't open another, nor is it opening one, which the job could wait for
+	 */
 	function copying(job: Job) {
-		if (
-			job.kind === "lease" ||
-			connections.size + opening < options.max ||
-			connections.size === 0
-		) {
+		if (job.kind === "lease" || opening > 0 || connections.size < options.max) {
 			return false;
 		}
 
