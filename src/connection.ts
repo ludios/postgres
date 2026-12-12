@@ -2053,6 +2053,11 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		if (origin && (x.own || x.error || !waiting)) {
 			unfence(origin);
 		}
+		// Whatever `x` settles with: an entry left in the cache would stay "parsing", and no later
+		// query could use its statement on this connection
+		if (x.kind === "query" && x.entry && unparsed(x)) {
+			drop(x.entry);
+		}
 
 		if (x.own) {
 			query.reject(decorate(query, x.own));
@@ -2088,20 +2093,20 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		release();
 	}
 
-	/** Fails exchange `x` with `error`, the server's; or runs a query again, for an error that a stale cache entry caused */
+	/**
+	 * Fails exchange `x` with `error`, the server's; or runs a query again, for an error that a stale
+	 * cache entry caused. settle(), the caller, has already dropped the entry of a statement that
+	 * `x` failed to prepare.
+	 */
 	function failed(x: UserExchange | LocalExchange, error: Failure) {
 		if (x.kind !== "query") {
 			settle_error(x, error);
 			return;
 		}
 		const { entry } = x,
-			// Whether the server may not have the statement that `x` prepares: no ParseComplete came
-			parsing = entry !== null && x.prepares && entry.state === "parsing";
+			parsing = unparsed(x);
 
 		if (error.code === "42P05" && x.statement.name && parsing) {
-			if (entry) {
-				drop(entry);
-			}
 			const name = x.statement.name;
 			x.statement.name += "_";
 			again_or_fail(
@@ -2113,13 +2118,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return;
 		}
 
-		if (!entry) {
-			settle_error(x, error);
-			return;
-		}
-
-		if (parsing) {
-			drop(entry);
+		if (!entry || parsing) {
 			settle_error(x, error);
 			return;
 		}
@@ -2645,6 +2644,15 @@ function usable(entry: Entry, statement: Statement): entry is Entry & { oids: nu
 		entry.oids !== null &&
 		(entry.state === "parsing" || (entry.state === "ready" && entry.version === statement.version))
 	);
+}
+
+/**
+ * @param x - a query exchange that was written
+ * @returns whether the server may not have the statement that `x` prepares: `x` prepares one, and
+ *   no ParseComplete has come for it
+ */
+function unparsed(x: QueryExchange) {
+	return x.prepares && x.entry !== null && x.entry.state === "parsing";
 }
 
 /**

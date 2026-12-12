@@ -638,3 +638,26 @@ test("A query that waits for its statement's description binds the statement tha
 	await sleep;
 	expect([renamed, x]).toEqual([222, 111]);
 });
+
+test("A statement whose Parse failed behind a query that left a transaction open is prepared again when used", async () => {
+	await using sql = postgres({ ...options, max: 2, prepare: true });
+	// Holds one of the two connections, so that every query below runs on the other
+	using _held = await sql.reserve();
+	const query = () => sql`select ${1}::int as x from test`,
+		code = (x: PromiseLike<unknown>) =>
+			x.then(
+				() => "ok",
+				(e) => e.code,
+			);
+	// The line comment hides the transaction's start from the pool, which would otherwise run that
+	// query alone. The query behind it fails in its Parse, because the table doesn't exist yet.
+	const before = await Promise.all([
+		code(sql.unsafe("start -- hidden\ntransaction")),
+		code(query()),
+	]);
+	await sql`create table test (a int)`;
+	expect([before, await code(query())]).toEqual([
+		["UNSAFE_TRANSACTION", "UNSAFE_TRANSACTION"],
+		"ok",
+	]);
+});
