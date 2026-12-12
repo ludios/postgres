@@ -584,19 +584,6 @@ class Listen {
 		this.#where = target(options);
 	}
 
-	/** Ends the listener connection, if there is one. @returns a promise of its end */
-	end() {
-		this.#channel_by_name.forEach((channel) => {
-			if (channel.timer !== null) {
-				this.#timers.clearTimeout(channel.timer);
-			}
-		});
-		if (!this.#closing) {
-			this.#closing = this.#sql ? this.#sql.end({ timeout: 0 }) : Promise.resolve();
-		}
-		return this.#closing;
-	}
-
 	/** @returns the listener connection, opened if there is none */
 	#connection(): postgres.Sql {
 		if (this.#sql) {
@@ -683,6 +670,49 @@ class Listen {
 	}
 
 	/**
+	 * Takes `channel` off the channels whose LISTEN is sent again since the listener connection
+	 * closed, and logs once the last of them listens again.
+	 */
+	#relistened(channel: Channel) {
+		if (this.#relistening === null || !this.#relistening.channels.delete(channel)) {
+			return;
+		}
+		if (this.#relistening.channels.size === 0) {
+			log.listen.info(
+				"listening again on all channels at {target}, {secs} s after their connection closed",
+				{ target: this.#where, secs: tenths(this.#timers.now() - this.#relistening.since) },
+			);
+			this.#relistening = null;
+		}
+	}
+
+	/**
+	 * Sends UNLISTEN for a channel on the listener connection, if it has one. A failure, as when the
+	 * connection is lost, which ends every LISTEN anyway, is only logged.
+	 * @param name - the channel's name
+	 */
+	async #unlisten_quietly(name: string) {
+		const x = this.#sql;
+		if (this.#closing || !x) {
+			return;
+		}
+		try {
+			await x`unlisten ${x.unsafe(identifier(name))}`;
+			log.listen.debug(
+				"stopped listening on channel {channel} at {target}: its last listener left",
+				{ channel: name, target: this.#where },
+			);
+		} catch (error) {
+			log.listen.debug("UNLISTEN {channel} at {target} failed: {reason}", {
+				channel: name,
+				target: this.#where,
+				reason: reason(error),
+				error,
+			});
+		}
+	}
+
+	/**
 	 * Sends LISTEN for a channel again, and if that fails, again after `options.backoff`, until it
 	 * succeeds, the channel has no listeners left, or the listener connection is ending.
 	 * @param channel - the channel
@@ -754,49 +784,6 @@ class Listen {
 				);
 			},
 		);
-	}
-
-	/**
-	 * Takes `channel` off the channels whose LISTEN is sent again since the listener connection
-	 * closed, and logs once the last of them listens again.
-	 */
-	#relistened(channel: Channel) {
-		if (this.#relistening === null || !this.#relistening.channels.delete(channel)) {
-			return;
-		}
-		if (this.#relistening.channels.size === 0) {
-			log.listen.info(
-				"listening again on all channels at {target}, {secs} s after their connection closed",
-				{ target: this.#where, secs: tenths(this.#timers.now() - this.#relistening.since) },
-			);
-			this.#relistening = null;
-		}
-	}
-
-	/**
-	 * Sends UNLISTEN for a channel on the listener connection, if it has one. A failure, as when the
-	 * connection is lost, which ends every LISTEN anyway, is only logged.
-	 * @param name - the channel's name
-	 */
-	async #unlisten_quietly(name: string) {
-		const x = this.#sql;
-		if (this.#closing || !x) {
-			return;
-		}
-		try {
-			await x`unlisten ${x.unsafe(identifier(name))}`;
-			log.listen.debug(
-				"stopped listening on channel {channel} at {target}: its last listener left",
-				{ channel: name, target: this.#where },
-			);
-		} catch (error) {
-			log.listen.debug("UNLISTEN {channel} at {target} failed: {reason}", {
-				channel: name,
-				target: this.#where,
-				reason: reason(error),
-				error,
-			});
-		}
 	}
 
 	/**
@@ -923,6 +910,19 @@ class Listen {
 		}
 
 		return { state: channel.state, unlisten };
+	}
+
+	/** Ends the listener connection, if there is one. @returns a promise of its end */
+	end() {
+		this.#channel_by_name.forEach((channel) => {
+			if (channel.timer !== null) {
+				this.#timers.clearTimeout(channel.timer);
+			}
+		});
+		if (!this.#closing) {
+			this.#closing = this.#sql ? this.#sql.end({ timeout: 0 }) : Promise.resolve();
+		}
+		return this.#closing;
 	}
 }
 
