@@ -52,18 +52,19 @@ type Congestion = { since: number; logged: number | null };
 
 /**
  * An outage of the pool: the time in which its attempts to open a connection fail, from the first
- * failed attempt until a connection can take queries again
+ * failed attempt until recovered() ends it, because a new connection can take queries or the types
+ * have loaded. Connections opened before the outage may serve queries throughout it.
  */
 type Outage = {
-	/** When the first attempt failed */
+	/** When the first attempt failed, or a connection closed while it waited for the pool's types */
 	since: number;
-	/** How many attempts have failed in a row; at least 1 once attempted() has counted the first */
+	/** How many attempts have failed in the outage; at least 1 (after attempted() has counted the first) */
 	attempts: number;
 	/** When the next attempt may be made */
 	next_attempt: number;
 	/** The timer of the next attempt, while one is scheduled */
 	timer: Timer | null;
-	/** The error that new jobs may fail with at once (see fast_failure()); null while the failures look transient */
+	/** The error that new jobs may fail with at once (see fail_fast()), in a box since it may be falsy; null while the failures look transient */
 	failure: { error: Failure } | null;
 	/** How many requests the pool has rejected during the outage */
 	rejected: number;
@@ -413,9 +414,9 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 			return;
 		}
 
-		const failing = fast_failure();
+		const failing = fail_fast();
 		if (failing) {
-			reject(job, failing);
+			reject(job, copy_error(failing.error));
 			return;
 		}
 
@@ -718,7 +719,6 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 	function connect() {
 		opening++;
 		watch();
-		unschedule();
 		(options.open || startup)(options, signal, replacing.length ? replacing.shift() : 0).then(
 			opened,
 			failed,
@@ -734,24 +734,26 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 	}
 
 	/**
-	 * @returns a copy of the outage's error, for the caller to fail one new job with at once, which
-	 *   this counts as rejected: the pool's connection attempts keep failing, none is in progress,
-	 *   the next is not due yet, and no connection could take a job. Else null.
+	 * Decides whether a new job fails at once, and counts it as rejected if so. It does while the
+	 * pool's connection attempts keep failing, none of them is in progress, the next one isn't due
+	 * yet, and every connection is leased.
+	 * @returns the box of the outage's error, for the caller to fail that one job with a copy of the
+	 *   error; or null, if the job is to wait for a connection
 	 */
-	function fast_failure() {
+	function fail_fast() {
 		if (
-			outage === null ||
-			outage.failure === null ||
-			outage.attempts <= 1 ||
-			opening !== 0 ||
-			now() >= outage.next_attempt ||
-			!stuck()
+			outage !== null &&
+			outage.failure !== null &&
+			outage.attempts > 1 &&
+			opening === 0 &&
+			now() < outage.next_attempt &&
+			stuck()
 		) {
-			return null;
+			outage.rejected++;
+			return outage.failure;
 		}
 
-		outage.rejected++;
-		return copy_error(outage.failure.error);
+		return null;
 	}
 
 	function stuck() {
@@ -1480,9 +1482,9 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 			throw Errors.connection("CONNECTION_ENDED", options, options.host[0], options.port[0]);
 		}
 
-		const failing = fast_failure();
+		const failing = fail_fast();
 		if (failing) {
-			throw failing;
+			throw copy_error(failing.error);
 		}
 
 		const missing = retype();

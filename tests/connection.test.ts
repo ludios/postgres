@@ -1553,6 +1553,42 @@ test("Queries and transactions fail fast with the connection error while connect
 	expect([codes, slow]).toEqual([Array(7).fill("ECONNREFUSED"), []]);
 });
 
+test("A backoff that isn't a number doesn't keep the pool from trying to connect again", async () => {
+	let attempts = 0;
+	await using sql = postgres({
+		...options,
+		backoff: () => NaN,
+		socket: async () => {
+			attempts++;
+			throw Object.assign(new Error("down"), { code: "DOWN" });
+		},
+	});
+	const codes = [];
+	for (let i = 0; i < 4; i++) {
+		codes.push(await sql`select 1`.catch((e) => e.code));
+	}
+	expect([codes, attempts]).toEqual([Array(4).fill("DOWN"), 4]);
+});
+
+test("Queries fail fast also when the connection attempts reject with undefined", async () => {
+	await using sql = postgres({
+		...options,
+		// The second attempt comes at once, and the third query within the wait for the third attempt
+		backoff: (retries: number) => (retries < 2 ? 0 : 60),
+		socket: () => Promise.reject(undefined),
+	});
+	const settled = [];
+	for (let i = 0; i < 3; i++) {
+		settled.push(
+			await sql`select 1`.then(
+				() => "resolved",
+				() => "rejected",
+			),
+		);
+	}
+	expect(settled).toEqual(["rejected", "rejected", "rejected"]);
+}, 3000);
+
 test("Errors from fast failures are separate objects for each query", async () => {
 	await using sql = postgres({ ...options, port: 1 });
 	const errors = [];
