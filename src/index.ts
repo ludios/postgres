@@ -94,7 +94,7 @@ function typed_parameters(types: Record<string, PostgresType>) {
 function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 	const options = parse_options(a, b),
 		types = options.shared_types || new Types(options),
-		pool = Pool(options, types),
+		pool = new Pool(options, types),
 		subscriptions = options.no_subscribe
 			? null
 			: new Subscribe(Postgres, { ...options, shared_types: types }),
@@ -112,6 +112,8 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 	options.serializers = view(types.serializers, (oid) => types.serializer(oid));
 
 	const typed = typed_parameters(options.types),
+		// A query's handler has the pool's cancel() as a function of its own
+		cancel = (q: Query) => pool.cancel(q),
 		sql = Sql(handler);
 
 	Object.defineProperties(sql, {
@@ -156,7 +158,7 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 		const handle: Handler = Object.assign(fn, {
 			debug: options.debug,
 			options,
-			cancel: fn.cancel || pool.cancel,
+			cancel: fn.cancel || cancel,
 		});
 
 		Object.assign(sql, {
@@ -226,7 +228,7 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 
 	async function reserve() {
 		const lease = await pool.acquire("reserve"),
-			reserved = Sql(Object.assign((q: Query) => lease.send(q), { cancel: pool.cancel }));
+			reserved = Sql(Object.assign((q: Query) => lease.send(q), { cancel }));
 
 		reserved.release = () => lease.release();
 		if (Symbol.dispose) {
@@ -353,7 +355,7 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 							});
 							lease.send(q);
 						},
-						{ cancel: pool.cancel },
+						{ cancel },
 					),
 				);
 
@@ -499,7 +501,7 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 		const q = new Query(
 			[text],
 			[],
-			Object.assign((query: Query) => lease.send(query), { options, cancel: pool.cancel }),
+			Object.assign((query: Query) => lease.send(query), { options, cancel }),
 			{ simple: true },
 		);
 		return q.execute();
