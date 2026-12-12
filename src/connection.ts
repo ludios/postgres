@@ -354,9 +354,8 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		status = ready.status,
 		flushing = false,
 		closed: ReturnType<typeof Errors.connection> | null = null,
-		closing: Promise<void> | null = null,
-		// Resolves `closing`.
-		resolve_closing: (() => void) | null = null,
+		// Set by close() and by destroy(); its promise resolves once the socket has closed
+		closing: PromiseWithResolvers<void> | null = null,
 		// Whether destroy() was called. If it was called before the socket closed, `closed` gets the
 		// code CONNECTION_DESTROYED; otherwise (also after close()), `closed` gets CONNECTION_CLOSED.
 		destroyed = false,
@@ -1294,12 +1293,10 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	function close(why?: string) {
 		if (!closing) {
 			close_reason = why ?? null;
-			closing = new Promise<void>((r) => {
-				resolve_closing = r;
-			});
+			closing = Promise.withResolvers<void>();
 			finish_closing();
 		}
-		return closing;
+		return closing.promise;
 	}
 
 	/**
@@ -1332,8 +1329,8 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 
 	function terminate() {
 		if (closed) {
-			if (resolve_closing) {
-				resolve_closing();
+			if (closing) {
+				closing.resolve();
 			}
 			return;
 		}
@@ -1349,7 +1346,8 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	function destroy() {
 		destroyed = true;
 		if (!closing) {
-			closing = Promise.resolve();
+			closing = Promise.withResolvers<void>();
+			closing.resolve();
 		}
 		socket.destroy();
 	}
@@ -1424,8 +1422,8 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		running.forEach((query) => query.settled || query.reject(decorate(query, copy_error(ended))));
 		running.clear();
 		open.clear();
-		if (resolve_closing) {
-			resolve_closing();
+		if (closing) {
+			closing.resolve();
 		}
 		events.onclose(connection, ended, lease_error, orderly);
 	}
