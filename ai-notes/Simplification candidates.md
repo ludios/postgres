@@ -30,6 +30,7 @@ Six features each add a rule for "may something be written behind this exchange?
 - 3a1d27e5bacc, 3a6aaac97e32: `Result` and `Query` hold `{ name, string, types, columns }`, not the exchange; each result of a simple query with several statements has its own columns in `.statement`.
 - 197912fd5f75: the pool's `outage` record.
 - 0ec95d6d76cd: the connection's `closing` is a `PromiseWithResolvers`.
+- c50c5ec2e7e8 repaired two regressions of 197912fd5f75 that its review found (a falsy connection error, a NaN backoff): a refactor of state here needs the reviews before the next one builds on it.
 - 74f45e4b37bf, 41eec590e851: the docs about cursors.
 
 ## Not worth doing

@@ -1,0 +1,14 @@
+Problems that the reviews of 197912fd5f75 (2026-12-12, in `~/.ai-code-reviews/*/197912fd5f75…`) found in src/pool.ts's handling of failed connection attempts, in code that the commit didn't write. A reviewer reproduced each one marked "run". None is fixed. The state is the `outage` record; see `attempted()`, `grow()`, `fail_fast()` and `recovered()`.
+
+- One short blip can reject every request for 10 to 20 s: while the pool is not in an outage, `grow()` opens up to `max` connections in parallel, and `attempted()` counts each failure, so 10 attempts that fail together are 10 "in a row", and the backoff and `fail_fast()` use that count.
+- Run: after one failed attempt to add a connection, a pool that still has a working connection can stay at that size: `pick()` pipelines onto busy connections while `outage !== null`, so nothing waits, and `grow()` retries only while a request waits. `min` isn't restored either (`min: 2, max: 2`: one connection, and no retry scheduled).
+- Run: with `max: 2`, a failed second attempt leaves a queued query waiting (until QUEUE_TIMEOUT) though `pick()` would now pipeline it: `failed()` calls only `grow()`, not `drain()`.
+- Run: a `backoff` function that throws leaves `attempted()` half done: the queue is not rejected, no attempt is scheduled, and the rejection is unhandled. One that returns Infinity, or more than 24.8 days, makes `grow()` loop on a 1 ms timer (`setTimeout` gets the delay unclamped).
+- Run: a `backoff` callback that cancels a waiting query runs `drain()` and `grow()` while `next_attempt` of the new record is still 0, so the next attempt comes at once.
+- Run: the retry timer stays set after the last waiting job was canceled or timed out, and it is a referenced timer.
+- `recovered()` ends the outage when the type load settles (also with TYPE_NOT_FOUND), though attempts to open more connections may still be failing; the next failure then counts from 1.
+- Run: "connected to … after N failed attempts" is logged by each connection that opens during an outage, also while it still waits for the types, so one outage can log it several times.
+- Run: the `connect_timeout` budget for transient failures (`expired` in `attempted()`) runs from the outage's start even while existing connections serve every request.
+- Run: `sql.close()` leaves the outage in place, so a query right after it can fail fast without an attempt, though the README says the next query opens a connection again. After `sql.end()` the record, with its error, stays as long as the client is referenced.
+- A log sink that cancels a waiting job from the "connecting failed" line makes `rejecting` count a job that then isn't rejected.
+- Neither the outage at clock 0 that `pick()` now sees, nor the retry timer that `recovered()` now cancels, has a test.
