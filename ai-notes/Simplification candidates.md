@@ -32,6 +32,7 @@ Six features each add a rule for "may something be written behind this exchange?
 - 0ec95d6d76cd: the connection's `closing` is a `PromiseWithResolvers`.
 - c50c5ec2e7e8 repaired two regressions of 197912fd5f75 that its review found (a falsy connection error, a NaN backoff): a refactor of state here needs the reviews before the next one builds on it.
 - 74f45e4b37bf, 41eec590e851: the docs about cursors.
+- a82ba8ec6234: `recover()` does all the cache work for a query that the server answered with an error, and says whether the query runs again; `failed()` and `again_or_fail()` are gone.
 - 84a6b61b3474: `usable()` accepts only a described entry, so `BindComplete()` only sets `bound`, and a query never binds a name whose ParseComplete hasn't come.
 
 ## Not worth doing
