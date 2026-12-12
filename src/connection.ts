@@ -166,8 +166,11 @@ export type QueryExchange = UserBase &
 		fresh: Entry | null;
 		/** For a retry: the entry of the exchange that is retried */
 		previous: Entry | null;
-		/** The names of the statements whose ParseComplete has not come yet */
-		parses: string[];
+		/**
+		 * Whether the exchange prepares the statement of `entry`: its Parse made the entry. Otherwise
+		 * the exchange uses an entry that another exchange made.
+		 */
+		prepares: boolean;
 		/** The types of the parameters, from ParameterDescription */
 		params: number[] | null;
 		/** The result format of each column for Bind, or null for text */
@@ -260,11 +263,6 @@ type CopyExchange = QueryExchange | SimpleExchange;
 type Entry = {
 	/** The name of the prepared statement on the connection */
 	name: string;
-	/**
-	 * The exchange that prepares the statement. ReadyForQuery sets it to null once that exchange has
-	 * ended, so that the cache does not keep the exchange's query.
-	 */
-	owner: QueryExchange | null;
 	/** The types of the parameters, or null until the server has described them */
 	oids: number[] | null;
 	/** The columns of the statement's rows, once the server has described them */
@@ -723,6 +721,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		prepared.set(entry.name, entry);
 		x.entry = entry;
 		x.fresh = null;
+		x.prepares = true;
 		if (prepared.size <= limit) {
 			return;
 		}
@@ -874,12 +873,12 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 
 		const typed = !inferred(built);
 		if (name) {
-			x.fresh = Entry(name, x, typed ? built.oids : null);
+			x.fresh = Entry(name, typed ? built.oids : null);
 		}
 		if (current) {
 			p.close(out, "S", name);
 		}
-		parse(x, name, statement.text, built.oids);
+		p.parse(out, name, statement.text, built.oids);
 		p.describe(out, "S", name);
 
 		if (!typed) {
@@ -890,11 +889,6 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 
 		x.learn = true;
 		run(x, name, serialize(built.oids, built, x.fresh || {}));
-	}
-
-	function parse(x: QueryExchange, name: string, query_text: string, oids: number[]) {
-		p.parse(out, name, query_text, oids);
-		x.parses.push(name);
 	}
 
 	/**
@@ -1686,17 +1680,8 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 
 	function ParseComplete() {
 		const x = answered("ParseComplete", answers.statement);
-		if (x.kind === "describe") {
-			return;
-		}
-		const name = x.parses.shift();
-		if (
-			name &&
-			x.entry &&
-			x.entry.name === name &&
-			x.entry.owner === x &&
-			x.entry.state === "parsing"
-		) {
+		// The only Parse of an exchange that prepares a statement is the one of that statement
+		if (x.kind === "query" && x.prepares && x.entry !== null && x.entry.state === "parsing") {
 			x.entry.state = "ready";
 		}
 	}
@@ -1737,7 +1722,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		}
 		if (x.learn) {
 			x.learn = false;
-			if (x.entry && x.entry.owner === x) {
+			if (x.entry && x.prepares) {
 				// A query whose types were all given: the entry was made with them
 				learned(x.entry, x.statement, x.query.wire.built.oids, columns);
 			}
@@ -2018,11 +2003,6 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			blocker = null;
 		}
 		settle(item);
-		// So that the cached statement no longer keeps the query that prepared it, with its values
-		// and rows
-		if (item.kind === "query" && item.entry && item.entry.owner === item) {
-			item.entry.owner = null;
-		}
 		for (let settled = sent[0]; settled && settled.kind === "local"; settled = sent[0]) {
 			sent.shift();
 			settle(settled);
@@ -2108,8 +2088,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return;
 		}
 		const { entry } = x,
-			parsing =
-				x.fresh !== null || (entry !== null && entry.owner === x && entry.state === "parsing");
+			parsing = x.fresh !== null || (entry !== null && x.prepares && entry.state === "parsing");
 
 		if (error.code === "42P05" && x.statement.name && parsing) {
 			if (entry) {
@@ -2131,7 +2110,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return;
 		}
 
-		if (entry.owner === x && entry.state === "parsing") {
+		if (x.prepares && entry.state === "parsing") {
 			drop(entry);
 			settle_error(x, error);
 			return;
@@ -2792,7 +2771,7 @@ function QueryExchange(query: Query, lease: Lease | null, statement: Statement):
 		entry: null,
 		fresh: null,
 		previous: null,
-		parses: [],
+		prepares: false,
 		params: null,
 		formats: null,
 		describing: false,
@@ -2893,15 +2872,12 @@ function LocalExchange(
 
 /**
  * @param name - the name of the prepared statement on the connection
- * @param owner - the exchange that prepares the statement. ReadyForQuery sets it to null once that
- *   exchange has ended, so that the cache does not keep the exchange's query.
  * @param oids - the types of the parameters, or null until the server has described them
  * @returns the connection's cache entry for a prepared statement
  */
-function Entry(name: string, owner: QueryExchange, oids: number[] | null): Entry {
+function Entry(name: string, oids: number[] | null): Entry {
 	return {
 		name,
-		owner,
 		oids,
 		columns: null,
 		// What binary_columns() gives for `columns`, once they are known
