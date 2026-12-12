@@ -20,7 +20,7 @@ type Begin = { lsn: bigint; time: Date; xid: number };
 type Commit = { lsn: bigint; end: bigint };
 
 /**
- * A change of a row, as parse() reports it: a public ReplicationEvent, before change() adds the
+ * A change of a row, as parse() reports it: a public ReplicationEvent, before #change() adds the
  * transaction's `lsn`, `time` and `xid`
  */
 type Change = {
@@ -51,77 +51,111 @@ function thenable(x: unknown): x is PromiseLike<unknown> {
 	return x !== null && x !== undefined && typeof (x as { then?: unknown }).then === "function";
 }
 
-export default function Subscribe(
-	postgres: (options: Record<string, any>) => any,
-	options: Options,
-) {
-	const subscribers = new Map<string, Set<Subscriber>>(),
-		persistent = !!options.slot,
-		slot = options.slot || "postgresjs_" + Math.random().toString(36).slice(2),
-		// The pid and secret key of the backend that streams the replication. `subscribe`
-		// returns this object to its caller.
-		state: { pid?: number; secret?: number } = {},
-		timers = options.timers,
-		// The pool's target, as the log lines name it
-		where = target(options);
+/**
+ * A pool's subscriptions to logical replication: the subscribers of each event, and the pool of one
+ * connection that streams the replication to them, which starts a new stream when one ends
+ */
+export default class Subscribe {
+	readonly #options: Options;
+	readonly #subscribers = new Map<string, Set<Subscriber>>();
+	readonly #persistent: boolean;
+	readonly #slot: string;
+	// The pid and secret key of the backend that streams the replication. `subscribe`
+	// returns this object to its caller.
+	readonly #state: { pid?: number; secret?: number } = {};
+	readonly #timers: Timers;
+	// The pool's target, as the log lines name it
+	readonly #where: string;
+	/** The promise of the stream's start, or of its restart; null before the first subscribe() */
+	#connection: Promise<unknown> | null = null;
+	/** The stream, while there is one */
+	#current: Stream | null = null;
+	#ended = false;
+	#retries = 0;
+	// How many times in a row the stream restarted to deliver again a transaction that a subscriber
+	// failed (see Stream's #fail()); the backoff of the restarts counts these too, so that a subscriber that
+	// fails the same transaction every time does not restart the stream at once, forever
+	#replays = 0;
+	// The LSN of the latest transaction that a subscriber failed, until it is handled; the replays
+	// end then, not when an earlier transaction, delivered again before it, is handled
+	#poison: bigint | null = null;
+	/** The pool that streams the replication */
+	readonly sql: any;
+	readonly #owner: Owner;
 
-	let connection: Promise<unknown> | null,
-		current: ReturnType<typeof Stream> | null = null,
-		ended = false,
-		retries = 0,
-		// How many times in a row the stream restarted to deliver again a transaction that a subscriber
-		// failed (see fail()); the backoff of the restarts counts these too, so that a subscriber that
-		// fails the same transaction every time does not restart the stream at once, forever
-		replays = 0,
-		// The LSN of the latest transaction that a subscriber failed, until it is handled; the replays
-		// end then, not when an earlier transaction, delivered again before it, is handled
-		poison: bigint | null = null;
-
-	const sql = (subscribe.sql = postgres({
-		...options,
-		transform: { column: {}, value: {}, row: {} },
-		max: 1,
-		idle_timeout: null,
-		max_lifetime: null,
-		connection: {
-			...options.connection,
-			replication: "database",
-		},
-		onclose: () => {
-			if (current) {
-				current.stop();
+	/**
+	 * @param postgres - makes a pool from options: the library's default export
+	 * @param options - the options of the pool that the subscriptions belong to
+	 */
+	constructor(postgres: (options: Record<string, any>) => any, options: Options) {
+		this.#options = options;
+		this.#persistent = !!options.slot;
+		this.#slot = options.slot || "postgresjs_" + Math.random().toString(36).slice(2);
+		this.#timers = options.timers;
+		this.#where = target(options);
+		this.sql = postgres({
+			...options,
+			transform: { column: {}, value: {}, row: {} },
+			max: 1,
+			idle_timeout: null,
+			max_lifetime: null,
+			connection: {
+				...options.connection,
+				replication: "database",
+			},
+			onclose: () => {
+				if (this.#current) {
+					this.#current.stop();
+				}
+				this.#current = null;
+				this.#state.pid = this.#state.secret = undefined;
+				if (!this.#ended) {
+					this.#restart();
+				}
+			},
+			no_subscribe: true,
+			role: "replication",
+		});
+		const end = this.sql.end,
+			close = this.sql.close;
+		this.sql.end = async () => {
+			this.#ended = true;
+			if (this.#current) {
+				await this.#current.finish();
 			}
-			current = null;
-			state.pid = state.secret = undefined;
-			if (!ended) {
-				restart();
+			return end();
+		};
+		this.sql.close = async () => {
+			if (this.#current) {
+				await this.#current.finish();
 			}
-		},
-		no_subscribe: true,
-		role: "replication",
-	}));
+			return close();
+		};
+		this.#owner = {
+			subscribers: this.#subscribers,
+			persistent: this.#persistent,
+			slot: this.#slot,
+			where: this.#where,
+			timers: this.#timers,
+			parsers: this.sql.options.parsers,
+			transform: options.transform,
+			handled: (lsn) => {
+				if (this.#poison === null || lsn >= this.#poison) {
+					this.#replays = 0;
+					this.#poison = null;
+				}
+			},
+			failed: (lsn) => {
+				this.#replays++;
+				if (lsn !== null && (this.#poison === null || lsn > this.#poison)) {
+					this.#poison = lsn;
+				}
+			},
+			close,
+		};
+	}
 
-	const end = sql.end,
-		close = sql.close;
-
-	sql.end = async () => {
-		ended = true;
-		if (current) {
-			await current.finish();
-		}
-		return end();
-	};
-
-	sql.close = async () => {
-		if (current) {
-			await current.finish();
-		}
-		return close();
-	};
-
-	return subscribe;
-
-	async function subscribe(
+	async subscribe(
 		event: string,
 		fn: Subscriber["fn"],
 		onsubscribe: () => void = noop,
@@ -129,426 +163,489 @@ export default function Subscribe(
 	) {
 		event = parse_event(event);
 
-		if (!connection) {
-			connection = init();
+		if (!this.#connection) {
+			this.#connection = this.#init();
 		}
 
 		const subscriber = { fn, onsubscribe, onerror },
-			fns = subscribers.get(event) ?? new Set<Subscriber>();
+			fns = this.#subscribers.get(event) ?? new Set<Subscriber>();
 		fns.add(subscriber);
-		subscribers.set(event, fns);
+		this.#subscribers.set(event, fns);
 
 		const unsubscribe = () => {
 			fns.delete(subscriber);
 			if (fns.size === 0) {
-				subscribers.delete(event);
+				this.#subscribers.delete(event);
 			}
 		};
 
-		return connection.then(
+		return this.#connection.then(
 			() => {
 				onsubscribe();
-				return { unsubscribe, state, sql };
+				return { unsubscribe, state: this.#state, sql: this.sql };
 			},
 			(error: Error) => {
 				unsubscribe();
-				connection = null;
+				this.#connection = null;
 				throw error;
 			},
 		);
 	}
 
-	function restart() {
+	#restart() {
 		// At once the first time; then, after a failed restart or for a replay, with an exponential
 		// backoff of at most 10 s
 		const delay =
-			retries === 0 && replays === 0 ? 0 : Math.min(100 * 2 ** (retries + replays), 10000);
-		retries++;
+			this.#retries === 0 && this.#replays === 0
+				? 0
+				: Math.min(100 * 2 ** (this.#retries + this.#replays), 10000);
+		this.#retries++;
 		log.subscribe.warn(
 			"restarting replication from slot {slot} on {target} in {delay} ms (attempt {retries}" +
-				(replays ? ", replay {replays} of a transaction that a subscriber failed)" : ")") +
-				(persistent
+				(this.#replays ? ", replay {replays} of a transaction that a subscriber failed)" : ")") +
+				(this.#persistent
 					? ""
 					: "; the temporary slot was dropped with its connection, so changes committed before the new one exists are not delivered"),
-			{ slot, target: where, delay, retries, replays },
+			{
+				slot: this.#slot,
+				target: this.#where,
+				delay,
+				retries: this.#retries,
+				replays: this.#replays,
+			},
 		);
-		connection = new Promise<void>((r) => timers.setTimeout(r, delay))
-			.then(() => (ended ? null : init()))
+		this.#connection = new Promise<void>((r) => this.#timers.setTimeout(r, delay))
+			.then(() => (this.#ended ? null : this.#init()))
 			.then(
 				(x) => {
-					retries = 0;
-					if (!ended) {
-						subscribers.forEach((event) => event.forEach(({ onsubscribe }) => onsubscribe()));
+					this.#retries = 0;
+					if (!this.#ended) {
+						this.#subscribers.forEach((event) => event.forEach(({ onsubscribe }) => onsubscribe()));
 					}
 					return x;
 				},
 				(error: Error) => {
-					report(error, "replication from slot {slot} on {target} failed", "", "warning", {
-						slot,
-						target: where,
-					});
-					if (!ended) {
-						restart();
+					report(
+						this.#subscribers,
+						error,
+						"replication from slot {slot} on {target} failed",
+						"",
+						"warning",
+						{
+							slot: this.#slot,
+							target: this.#where,
+						},
+					);
+					if (!this.#ended) {
+						this.#restart();
 					}
 				},
 			);
-		connection.catch(noop);
+		this.#connection.catch(noop);
 	}
 
-	async function init() {
-		if (!options.publications) {
+	async #init() {
+		if (!this.#options.publications) {
 			throw new Error("Missing publication names");
 		}
 
-		await sql
+		await this.sql
 			.unsafe(
-				`CREATE_REPLICATION_SLOT ${slot}${persistent ? "" : " TEMPORARY"} LOGICAL pgoutput NOEXPORT_SNAPSHOT`,
+				`CREATE_REPLICATION_SLOT ${this.#slot}${this.#persistent ? "" : " TEMPORARY"} LOGICAL pgoutput NOEXPORT_SNAPSHOT`,
 			)
 			.then(
 				() => {
 					log_at(
 						log.subscribe,
-						persistent ? "info" : "debug",
-						persistent
+						this.#persistent ? "info" : "debug",
+						this.#persistent
 							? "created replication slot {slot} on {target}"
 							: "created temporary replication slot {slot} on {target}",
-						{ slot, target: where },
+						{ slot: this.#slot, target: this.#where },
 					);
 				},
 				(error: Failure) => {
-					if (!persistent || error.code !== "42710") {
+					if (!this.#persistent || error.code !== "42710") {
 						throw error;
 					}
 					log.subscribe.debug("using existing replication slot {slot} on {target}", {
-						slot,
-						target: where,
+						slot: this.#slot,
+						target: this.#where,
 					});
 				},
 			);
 
-		const query = sql.unsafe(
-			`START_REPLICATION SLOT ${slot} LOGICAL 0/0 (proto_version '1', publication_names '${options.publications}')`,
+		const query = this.sql.unsafe(
+			`START_REPLICATION SLOT ${this.#slot} LOGICAL 0/0 (proto_version '1', publication_names '${this.#options.publications}')`,
 		);
 		query.catch(noop);
 		const stream = await query.writable();
-		current = Stream(stream);
-		state.pid = query.state && query.state.pid;
-		state.secret = query.state && query.state.secret;
+		this.#current = new Stream(stream, this.#owner);
+		this.#state.pid = query.state && query.state.pid;
+		this.#state.secret = query.state && query.state.secret;
 		log.subscribe.info(
 			"replication stream started from slot {slot} on {target} for publications {publications} (backend pid {pid})",
-			{ slot, target: where, publications: options.publications, pid: state.pid },
+			{
+				slot: this.#slot,
+				target: this.#where,
+				publications: this.#options.publications,
+				pid: this.#state.pid,
+			},
 		);
-		return current;
+		return this.#current;
 	}
+}
 
-	function Stream(stream: Duplex) {
-		const relations: Record<number, postgres.RelationInfo> = {};
-		let acked = 0n,
-			received = 0n,
-			transaction: Transaction | null = null,
-			// The promise of the subscribers' handling of the changes so far, while one is pending
-			queue: Promise<unknown> | null = null,
-			failed = false,
-			stopped = false,
-			timer: Timer | null = timers.setTimeout(tick, status_interval),
-			soon: ReturnType<Timers["setImmediate"]> | null = null;
+/**
+ * Gives `error` to the onerror handlers (`subscriber`'s, or every subscriber's for an error of
+ * the stream), and logs it: at `level`, or at error if no handler got it, as this line is then
+ * the only report.
+ * @param subscribers - the subscribers of each event
+ * @param what - what failed, with `{name}` placeholders of `properties`
+ * @param then - what follows, such as `; restarting ...`; "" for nothing
+ */
+function report(
+	subscribers: Map<string, Set<Subscriber>>,
+	error: unknown,
+	what: string,
+	then: string,
+	level: LogLevel,
+	properties: Record<string, unknown>,
+	subscriber?: Subscriber,
+) {
+	const handlers = subscriber
+		? [subscriber.onerror]
+		: [...subscribers.values()].flatMap((subs) => [...subs].map((s) => s.onerror));
 
-		stream.on("data", data);
+	const listeners = handlers.filter((fn): fn is (error: Error) => void => typeof fn === "function");
+	listeners.forEach((fn) => fn(error as Error));
+	log_at(
+		log.subscribe,
+		listeners.length ? level : "error",
+		what + (listeners.length ? "" : " (no onerror handler)") + then + ": {reason}",
+		{ ...properties, reason: reason(error), error },
+	);
+}
+
+/** What a Stream needs of the Subscribe that started it */
+type Owner = {
+	/** The subscribers of each event */
+	subscribers: Map<string, Set<Subscriber>>;
+	/** Whether the slot outlives its connection (`options.slot`), so that a failed transaction is delivered again */
+	persistent: boolean;
+	slot: string;
+	/** The pool's target, as the log lines name it */
+	where: string;
+	timers: Timers;
+	/** The parsers of the pool that streams the replication, by type OID */
+	parsers: Options["parsers"];
+	transform: Options["transform"];
+	/** Called once the subscribers have handled the transaction that committed at `lsn` */
+	handled(lsn: bigint): void;
+	/**
+	 * Called when a subscriber failed and the stream ends, so that the transaction is delivered again.
+	 * @param lsn - the LSN of the transaction that the stream was in; null if it was in none
+	 */
+	failed(lsn: bigint | null): void;
+	/** Closes the connection of the stream, after which the Subscribe starts a new stream */
+	close(): unknown;
+};
+
+/**
+ * One replication stream: gives each change to its subscribers, a transaction at a time, and
+ * tells the server how far the subscribers have got
+ */
+class Stream {
+	readonly #stream: Duplex;
+	readonly #owner: Owner;
+	/** What parse() calls for the messages of a transaction; made once, as parse() runs for each message */
+	readonly #handlers: Message;
+	readonly #relations: Record<number, postgres.RelationInfo> = {};
+	#acked = 0n;
+	#received = 0n;
+	#transaction: Transaction | null = null;
+	// The promise of the subscribers' handling of the changes so far, while one is pending
+	#queue: Promise<unknown> | null = null;
+	#failed = false;
+	#stopped = false;
+	#timer: Timer | null;
+	#soon: ReturnType<Timers["setImmediate"]> | null = null;
+
+	/**
+	 * @param stream - the COPY stream of a START_REPLICATION query
+	 * @param owner - the Subscribe that started the query
+	 */
+	constructor(stream: Duplex, owner: Owner) {
+		this.#stream = stream;
+		this.#owner = owner;
+		this.#handlers = {
+			begin: (x) => this.#begin(x),
+			commit: (x) => this.#commit(x),
+			change: (row, info) => this.#change(row, info),
+		};
+		this.#timer = owner.timers.setTimeout(() => this.#tick(), status_interval);
+		stream.on("data", (x: Buffer) => this.#data(x));
 		stream.on("error", (error: Error) => {
-			if (!failed) {
-				report(error, "replication from slot {slot} on {target} failed", "", "warning", {
-					slot,
-					target: where,
-				});
+			if (!this.#failed) {
+				report(
+					this.#owner.subscribers,
+					error,
+					"replication from slot {slot} on {target} failed",
+					"",
+					"warning",
+					{
+						slot: this.#owner.slot,
+						target: this.#owner.where,
+					},
+				);
 			}
 		});
 		stream.on("close", () => {
-			const unexpected = !stopped;
-			stop();
+			const unexpected = !this.#stopped;
+			this.stop();
 			if (unexpected) {
-				close();
+				this.#owner.close();
 			}
 		});
+	}
 
-		return { stop, finish };
-
-		function data(x: Buffer) {
-			if (x[0] === 0x77) {
-				received = max(received, x.readBigUInt64BE(9));
-				parse(
-					x.subarray(25),
-					relations,
-					sql.options.parsers,
-					{ begin, commit, change },
-					options.transform,
-				);
-			} else if (x[0] === 0x6b) {
-				received = max(received, x.readBigUInt64BE(1));
-				if (idle()) {
-					acked = max(acked, received);
-				}
-				if (x[17]) {
-					status();
-				}
-			}
-		}
-
-		function begin(x: Begin) {
-			transaction = { lsn: x.lsn, time: x.time, xid: x.xid };
-		}
-
-		function commit(x: Commit) {
-			if (began("a Commit")) {
-				transaction = null;
-				run(() => {
-					if (poison === null || x.lsn >= poison) {
-						replays = 0;
-						poison = null;
-					}
-					confirm(x.end);
-				});
-			}
-		}
-
-		function change(row: postgres.Row | null, info: Change) {
-			const open = began("a change");
-			if (open) {
-				info.lsn = lsn_to_string(open.lsn);
-				info.time = open.time;
-				info.xid = open.xid;
-				run(() => handle(row, info));
-			}
-		}
-
-		/**
-		 * @param what - the message that came, for the error
-		 * @returns the transaction that the stream is in; or null, having failed the stream, as the
-		 *   message came outside one
-		 */
-		function began(what: string) {
-			if (transaction === null) {
-				stream.destroy(new Error("The replication stream sent " + what + " before a Begin"));
-			}
-			return transaction;
-		}
-
-		function run(fn: () => unknown) {
-			if (failed || stopped) {
-				return;
-			}
-
-			if (queue) {
-				queue = queue.then(() => (failed || stopped ? null : fn()));
-				return;
-			}
-
-			const result = fn();
-			if (result instanceof Promise) {
-				queue = result;
-				stream.pause();
-				drain(result);
-			}
-		}
-
-		/** Resumes the stream once `at` (the `queue`), and what queued behind it, have settled */
-		function drain(at: Promise<unknown>) {
-			at.then(() => {
-				if (queue !== at) {
-					if (queue) {
-						drain(queue);
-					}
-					return;
-				}
-
-				queue = null;
-				if (!stopped && !failed) {
-					stream.resume();
-				}
-			}, noop);
-		}
-
-		/** Confirms the transaction whose changes the subscribers have handled, up to `lsn`, the LSN of its end */
-		function confirm(lsn: bigint) {
-			acked = max(acked, lsn);
-			if (persistent && !soon) {
-				soon = timers.setImmediate(() => {
-					soon = null;
-					status();
-				});
-			}
-		}
-
-		function handle(row: postgres.Row | null, info: Change) {
-			const path = info.relation.schema + "." + info.relation.table,
-				key =
-					row && info.relation.keys.length ? "=" + info.relation.keys.map((x) => row[x.name]) : "",
-				pending: Promise<unknown>[] = [];
-
-			call(pending, "*", row, info);
-			call(pending, "*:" + path, row, info);
-			if (key) {
-				call(pending, "*:" + path + key, row, info);
-			}
-			call(pending, info.command, row, info);
-			call(pending, info.command + ":" + path, row, info);
-			if (key) {
-				call(pending, info.command + ":" + path + key, row, info);
-			}
-			return pending.length ? Promise.all(pending) : null;
-		}
-
-		function call(
-			pending: Promise<unknown>[],
-			event: string,
-			row: postgres.Row | null,
-			info: Change,
-		) {
-			const fns = subscribers.get(event);
-			if (fns) {
-				fns.forEach((subscriber) => {
-					let result: unknown;
-					try {
-						// The change has the transaction's fields by now: it is a ReplicationEvent
-						result = subscriber.fn(row, info as postgres.ReplicationEvent, event);
-					} catch (error) {
-						return fail(error, subscriber, event);
-					}
-					if (thenable(result)) {
-						pending.push(Promise.resolve(result).catch((error) => fail(error, subscriber, event)));
-					}
-				});
-			}
-		}
-
-		/**
-		 * Reports that `subscriber` (of `event`) threw or rejected, and, with a persistent slot, ends
-		 * the stream so that the transaction is delivered again, once the stream has restarted.
-		 */
-		function fail(error: unknown, subscriber: Subscriber, event: string) {
-			const retrying = persistent && !failed;
-			report(
-				error,
-				"subscriber of {event} on {target} failed",
-				retrying
-					? "; restarting replication from slot {slot} to deliver the transaction again"
-					: persistent
-						? ""
-						: "; the callback is not retried",
-				persistent ? "warning" : "error",
-				{ event, target: where, slot },
-				subscriber,
+	#data(x: Buffer) {
+		if (x[0] === 0x77) {
+			this.#received = max(this.#received, x.readBigUInt64BE(9));
+			parse(
+				x.subarray(25),
+				this.#relations,
+				this.#owner.parsers,
+				this.#handlers,
+				this.#owner.transform,
 			);
-			if (!retrying) {
-				return;
+		} else if (x[0] === 0x6b) {
+			this.#received = max(this.#received, x.readBigUInt64BE(1));
+			if (this.#idle()) {
+				this.#acked = max(this.#acked, this.#received);
 			}
-
-			failed = true;
-			replays++;
-			if (transaction !== null && (poison === null || transaction.lsn > poison)) {
-				poison = transaction.lsn;
+			if (x[17]) {
+				this.#status();
 			}
-			queue = null;
-			stop();
-			stream.destroy(new Error("A subscriber failed, so the transaction is delivered again"));
-			close();
 		}
+	}
 
-		function idle() {
-			return !transaction && !queue;
-		}
+	#begin(x: Begin) {
+		this.#transaction = { lsn: x.lsn, time: x.time, xid: x.xid };
+	}
 
-		function tick() {
-			timer = null;
-			if (stopped) {
-				return;
-			}
-
-			status();
-			timer = timers.setTimeout(tick, status_interval);
-		}
-
-		function status() {
-			if (stopped || stream.destroyed || !stream.writable) {
-				return;
-			}
-
-			const x = Buffer.alloc(34);
-			x[0] = 0x72;
-			x.writeBigUInt64BE(acked, 1);
-			x.writeBigUInt64BE(acked, 9);
-			x.writeBigUInt64BE(acked, 17);
-			x.writeBigInt64BE(BigInt(Date.now()) * 1000n - epoch, 25);
-			stream.write(x);
-		}
-
-		async function finish() {
-			if (queue) {
-				await queue.catch(noop);
-			}
-			if (!failed) {
-				if (idle()) {
-					acked = max(acked, received);
-				}
-				status();
-			}
-			stop();
-			if (!stream.destroyed) {
-				await new Promise((r) => {
-					stream.once("close", r);
-					stream.end();
-				});
-			}
-			log.subscribe.debug("replication from slot {slot} on {target} stopped", {
-				slot,
-				target: where,
+	#commit(x: Commit) {
+		if (this.#began("a Commit")) {
+			this.#transaction = null;
+			this.#run(() => {
+				this.#owner.handled(x.lsn);
+				this.#confirm(x.end);
 			});
 		}
+	}
 
-		function stop() {
-			if (stopped) {
-				return;
-			}
-
-			stopped = true;
-			if (timer) {
-				timers.clearTimeout(timer);
-			}
-			if (soon) {
-				timers.clearImmediate(soon);
-			}
-			timer = soon = null;
+	#change(row: postgres.Row | null, info: Change) {
+		const open = this.#began("a change");
+		if (open) {
+			info.lsn = lsn_to_string(open.lsn);
+			info.time = open.time;
+			info.xid = open.xid;
+			this.#run(() => this.#handle(row, info));
 		}
 	}
 
 	/**
-	 * Gives `error` to the onerror handlers (`subscriber`'s, or every subscriber's for an error of
-	 * the stream), and logs it: at `level`, or at error if no handler got it, as this line is then
-	 * the only report.
-	 * @param what - what failed, with `{name}` placeholders of `properties`
-	 * @param then - what follows, such as `; restarting ...`; "" for nothing
+	 * @param what - the message that came, for the error
+	 * @returns the transaction that the stream is in; or null, having failed the stream, as the
+	 *   message came outside one
 	 */
-	function report(
-		error: unknown,
-		what: string,
-		then: string,
-		level: LogLevel,
-		properties: Record<string, unknown>,
-		subscriber?: Subscriber,
-	) {
-		const handlers = subscriber
-			? [subscriber.onerror]
-			: [...subscribers.values()].flatMap((subs) => [...subs].map((s) => s.onerror));
+	#began(what: string) {
+		if (this.#transaction === null) {
+			this.#stream.destroy(new Error("The replication stream sent " + what + " before a Begin"));
+		}
+		return this.#transaction;
+	}
 
-		const listeners = handlers.filter(
-			(fn): fn is (error: Error) => void => typeof fn === "function",
+	#run(fn: () => unknown) {
+		if (this.#failed || this.#stopped) {
+			return;
+		}
+
+		if (this.#queue) {
+			this.#queue = this.#queue.then(() => (this.#failed || this.#stopped ? null : fn()));
+			return;
+		}
+
+		const result = fn();
+		if (result instanceof Promise) {
+			this.#queue = result;
+			this.#stream.pause();
+			this.#drain(result);
+		}
+	}
+
+	/** Resumes the stream once `at` (the `#queue`), and what queued behind it, have settled */
+	#drain(at: Promise<unknown>) {
+		at.then(() => {
+			if (this.#queue !== at) {
+				if (this.#queue) {
+					this.#drain(this.#queue);
+				}
+				return;
+			}
+
+			this.#queue = null;
+			if (!this.#stopped && !this.#failed) {
+				this.#stream.resume();
+			}
+		}, noop);
+	}
+
+	/** Confirms the transaction whose changes the subscribers have handled, up to `lsn`, the LSN of its end */
+	#confirm(lsn: bigint) {
+		this.#acked = max(this.#acked, lsn);
+		if (this.#owner.persistent && !this.#soon) {
+			this.#soon = this.#owner.timers.setImmediate(() => {
+				this.#soon = null;
+				this.#status();
+			});
+		}
+	}
+
+	#handle(row: postgres.Row | null, info: Change) {
+		const path = info.relation.schema + "." + info.relation.table,
+			key =
+				row && info.relation.keys.length ? "=" + info.relation.keys.map((x) => row[x.name]) : "",
+			pending: Promise<unknown>[] = [];
+
+		this.#call(pending, "*", row, info);
+		this.#call(pending, "*:" + path, row, info);
+		if (key) {
+			this.#call(pending, "*:" + path + key, row, info);
+		}
+		this.#call(pending, info.command, row, info);
+		this.#call(pending, info.command + ":" + path, row, info);
+		if (key) {
+			this.#call(pending, info.command + ":" + path + key, row, info);
+		}
+		return pending.length ? Promise.all(pending) : null;
+	}
+
+	#call(pending: Promise<unknown>[], event: string, row: postgres.Row | null, info: Change) {
+		const fns = this.#owner.subscribers.get(event);
+		if (fns) {
+			fns.forEach((subscriber) => {
+				let result: unknown;
+				try {
+					// The change has the transaction's fields by now: it is a ReplicationEvent
+					result = subscriber.fn(row, info as postgres.ReplicationEvent, event);
+				} catch (error) {
+					return this.#fail(error, subscriber, event);
+				}
+				if (thenable(result)) {
+					pending.push(
+						Promise.resolve(result).catch((error) => this.#fail(error, subscriber, event)),
+					);
+				}
+			});
+		}
+	}
+
+	/**
+	 * Reports that `subscriber` (of `event`) threw or rejected, and, with a owner.persistent slot, ends
+	 * the stream so that the transaction is delivered again, once the stream has restarted.
+	 */
+	#fail(error: unknown, subscriber: Subscriber, event: string) {
+		const retrying = this.#owner.persistent && !this.#failed;
+		report(
+			this.#owner.subscribers,
+			error,
+			"subscriber of {event} on {target} failed",
+			retrying
+				? "; restarting replication from slot {slot} to deliver the transaction again"
+				: this.#owner.persistent
+					? ""
+					: "; the callback is not retried",
+			this.#owner.persistent ? "warning" : "error",
+			{ event, target: this.#owner.where, slot: this.#owner.slot },
+			subscriber,
 		);
-		listeners.forEach((fn) => fn(error as Error));
-		log_at(
-			log.subscribe,
-			listeners.length ? level : "error",
-			what + (listeners.length ? "" : " (no onerror handler)") + then + ": {reason}",
-			{ ...properties, reason: reason(error), error },
-		);
+		if (!retrying) {
+			return;
+		}
+
+		this.#failed = true;
+		this.#owner.failed(this.#transaction === null ? null : this.#transaction.lsn);
+		this.#queue = null;
+		this.stop();
+		this.#stream.destroy(new Error("A subscriber failed, so the transaction is delivered again"));
+		this.#owner.close();
+	}
+
+	#idle() {
+		return !this.#transaction && !this.#queue;
+	}
+
+	#tick() {
+		this.#timer = null;
+		if (this.#stopped) {
+			return;
+		}
+
+		this.#status();
+		this.#timer = this.#owner.timers.setTimeout(() => this.#tick(), status_interval);
+	}
+
+	#status() {
+		if (this.#stopped || this.#stream.destroyed || !this.#stream.writable) {
+			return;
+		}
+
+		const x = Buffer.alloc(34);
+		x[0] = 0x72;
+		x.writeBigUInt64BE(this.#acked, 1);
+		x.writeBigUInt64BE(this.#acked, 9);
+		x.writeBigUInt64BE(this.#acked, 17);
+		x.writeBigInt64BE(BigInt(Date.now()) * 1000n - epoch, 25);
+		this.#stream.write(x);
+	}
+
+	async finish() {
+		if (this.#queue) {
+			await this.#queue.catch(noop);
+		}
+		if (!this.#failed) {
+			if (this.#idle()) {
+				this.#acked = max(this.#acked, this.#received);
+			}
+			this.#status();
+		}
+		this.stop();
+		if (!this.#stream.destroyed) {
+			await new Promise((r) => {
+				this.#stream.once("close", r);
+				this.#stream.end();
+			});
+		}
+		log.subscribe.debug("replication from slot {slot} on {target} stopped", {
+			slot: this.#owner.slot,
+			target: this.#owner.where,
+		});
+	}
+
+	stop() {
+		if (this.#stopped) {
+			return;
+		}
+
+		this.#stopped = true;
+		if (this.#timer) {
+			this.#owner.timers.clearTimeout(this.#timer);
+		}
+		if (this.#soon) {
+			this.#owner.timers.clearImmediate(this.#soon);
+		}
+		this.#timer = this.#soon = null;
 	}
 }
 

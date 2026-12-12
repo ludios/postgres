@@ -95,9 +95,9 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 	const options = parse_options(a, b),
 		types = options.shared_types || new Types(options),
 		pool = Pool(options, types),
-		subscribe = options.no_subscribe
+		subscriptions = options.no_subscribe
 			? null
-			: Subscribe(Postgres, { ...options, shared_types: types }),
+			: new Subscribe(Postgres, { ...options, shared_types: types }),
 		listener = new Listen(options);
 
 	if (types.named && !options.fetch_types) {
@@ -121,7 +121,9 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 
 	Object.assign(sql, {
 		largeObject: largeObject.bind(null, sql),
-		subscribe,
+		subscribe: subscriptions
+			? (...args: Parameters<Subscribe["subscribe"]>) => subscriptions.subscribe(...args)
+			: null,
 		CLOSE,
 		END: CLOSE,
 		PostgresError,
@@ -506,7 +508,7 @@ function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
 	async function end(end_options?: { timeout?: number | null }) {
 		await Promise.all([
 			listener.end(),
-			subscribe && subscribe.sql ? subscribe.sql.end({ timeout: 0 }) : null,
+			subscriptions ? subscriptions.sql.end({ timeout: 0 }) : null,
 		]);
 		return pool.end(end_options);
 	}
