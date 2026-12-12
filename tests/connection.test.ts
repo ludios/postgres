@@ -1589,6 +1589,34 @@ test("Queries fail fast also when the connection attempts reject with undefined"
 	expect(settled).toEqual(["rejected", "rejected", "rejected"]);
 }, 3000);
 
+test("Connection attempts that fail together count as one failure in a row", async () => {
+	let down = true;
+	// The numbers of failures in a row that `sql` gives `backoff`
+	const retries: number[] = [];
+	await using sql = postgres({
+		...options,
+		max: 4,
+		// After a second failure in a row, the pool would fail the last query at once
+		backoff: (n: number) => {
+			retries.push(n);
+			return n < 2 ? 0.05 : 60;
+		},
+		socket: async () => {
+			if (down) {
+				await delay(20);
+				throw Object.assign(new Error("down"), { code: "DOWN" });
+			}
+			return net.connect(pg_port, "localhost");
+		},
+	});
+	const codes = await Promise.all(
+		Array.from({ length: 4 }, () => sql`select 1`.catch((e) => e.code)),
+	);
+	down = false;
+	const [{ x }] = await sql`select 1 as x`;
+	expect([codes, retries, x]).toEqual([Array(4).fill("DOWN"), [1], 1]);
+}, 3000);
+
 test("Errors from fast failures are separate objects for each query", async () => {
 	await using sql = postgres({ ...options, port: 1 });
 	const errors = [];

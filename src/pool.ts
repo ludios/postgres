@@ -58,8 +58,17 @@ type Congestion = { since: number; logged: number | null };
 type Outage = {
 	/** When the first attempt failed, or a connection closed while it waited for the pool's types */
 	since: number;
-	/** How many attempts have failed in the outage; at least 1 (after attempted() has counted the first) */
+	/**
+	 * How many attempts have failed in a row in the outage; at least 1 (after attempted() has counted
+	 * the first). Attempts that were in progress together count as one: see `retrying`.
+	 */
 	attempts: number;
+	/**
+	 * Whether an attempt has begun since the latest failure that `attempts` counts. The next failure
+	 * is counted only if one has: a failure of an attempt that began earlier, alongside the counted
+	 * one, doesn't show that the server is still down.
+	 */
+	retrying: boolean;
 	/** When the next attempt may be made */
 	next_attempt: number;
 	/** The timer of the next attempt, while one is scheduled */
@@ -718,6 +727,9 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 
 	function connect() {
 		opening++;
+		if (outage !== null) {
+			outage.retrying = true;
+		}
 		watch();
 		(options.open || startup)(options, signal, replacing.length ? replacing.shift() : 0).then(
 			opened,
@@ -789,7 +801,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 			log.pool,
 			ready.elapsed >= slow_query_ms ? "warning" : !ever || outage || reconnect ? "info" : "debug",
 			outage
-				? "connected to {target} in {ms} ms, after {retries} failed attempts spanning {down} s" +
+				? "connected to {target} in {ms} ms, after {retries} failed attempts in a row spanning {down} s" +
 						(outage.rejected ? " ({rejected} requests rejected meanwhile)" : "") +
 						": connection {id}, backend pid {pid}, tls {tls}, auth {auth}"
 				: "connected to {target} in {ms} ms: connection {id}, backend pid {pid}, tls {tls}, auth {auth}",
@@ -935,18 +947,30 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 		}
 	}
 
+	/**
+	 * Records that an attempt to get a connection that takes queries failed: begins an outage if the
+	 * pool isn't in one, counts the failure if it is one more in a row (see `Outage.retrying`), and
+	 * rejects the waiting jobs if nothing is left that could serve them.
+	 * @param error - what the attempt failed with
+	 */
 	function attempted(error: Failure) {
 		const current = (outage ??= {
 			since: now(),
 			attempts: 0,
+			// So that this first failure is counted
+			retrying: true,
 			next_attempt: 0,
 			timer: null,
 			failure: null,
 			rejected: 0,
 		});
-		current.attempts++;
-		const delay_s = backoff_seconds(options.backoff, current.attempts);
-		current.next_attempt = now() + 1000 * delay_s;
+		const counted = current.retrying;
+		if (counted) {
+			current.retrying = false;
+			current.attempts++;
+			current.next_attempt = now() + 1000 * backoff_seconds(options.backoff, current.attempts);
+		}
+		const delay_ms = Math.max(0, Math.round(current.next_attempt - now()));
 
 		const transient = !!error && (error.code === "CONNECTION_CLOSED" || error.code === "53300"),
 			expired = options.connect_timeout && now() - current.since >= options.connect_timeout * 1000;
@@ -964,7 +988,10 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 			);
 		} else {
 			log.pool.warn(
-				"connecting to {target} failed ({retries} in a row)" +
+				"connecting to {target} failed (" +
+					(counted
+						? "{retries} in a row)"
+						: "an attempt begun before the latest failure; still {retries} in a row)") +
 					rejections +
 					(left
 						? "; next attempt in {delay} ms ({waiting} waiting)"
@@ -974,7 +1001,7 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 					target: where,
 					retries: current.attempts,
 					rejecting,
-					delay: Math.round(1000 * delay_s),
+					delay: delay_ms,
 					waiting: left,
 					reason: reason(error),
 					error,
