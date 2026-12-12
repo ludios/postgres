@@ -1475,8 +1475,7 @@ test("sql.close() lets a running transaction and a reserved connection finish fi
 		(e) => e.code,
 	);
 	reserved.release();
-	await closing;
-	expect([result, n, after]).toEqual(["committed", 2, 1]);
+	expect([result, n, after, await closing]).toEqual(["committed", 2, 1, undefined]);
 });
 
 test("With several hosts every new connection tries the first host first, as in v3", async () => {

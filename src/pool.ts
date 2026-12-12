@@ -1742,9 +1742,14 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 		}
 	}
 
-	function close() {
+	/**
+	 * Closes every connection that is open now: one with a lease once the lease is released, any
+	 * other once nothing is in flight on it.
+	 * @returns a promise that resolves once those connections have closed
+	 */
+	async function close() {
 		used = false;
-		return Promise.all(
+		await Promise.all(
 			[...connections].map((c) =>
 				c.lease
 					? new Promise<void>((r) => {
