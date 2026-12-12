@@ -84,7 +84,7 @@ async function simulate(seed: number) {
 		random = Random(seed),
 		clock = Clock((e) => violations.push("uncaught in a timer: " + ((e && e.stack) || e))),
 		clients: End[] = [],
-		// The ids of the queries whose cancel() was called
+		// The ids of the queries that may fail with 57014: see cancel_sometimes()
 		cancelled = new Set<number>(),
 		config = {
 			max: random.pick([1, 2, 3, 5]),
@@ -280,27 +280,38 @@ async function simulate(seed: number) {
 	}
 
 	/**
-	 * Cancels query `q` after up to `ms` milliseconds, in 30% of the calls. From the call of its
-	 * cancel() on, `cancelled` has `id`, unless cancel() refuses with CANCEL_NOT_SENT: no cancel
-	 * request names the query then.
+	 * In 30% of the calls, cancels query `q` after up to `ms` milliseconds: through its cancel(), or,
+	 * in half of those calls, through an AbortSignal that it is given now, so that it may run alone
+	 * (see lonely() in pool.ts). From then on, `cancelled` has `id`, unless cancel() rejects with
+	 * CANCEL_NOT_SENT, since the connection didn't send a cancel request for the query then.
+	 * (.signal() ignores that rejection, so `cancelled` keeps the id of a query that was given one.)
 	 * @param q - a query that has not been awaited yet
 	 * @param id - the query's id
 	 * @returns `q`
 	 */
 	function cancel_sometimes(q: any, id: number, ms: number) {
-		if (random.chance(0.3)) {
-			clock.timers.setTimeout(
-				() => {
-					cancelled.add(id);
-					return Promise.resolve(q.cancel()).catch((e: any) => {
-						if (e && e.code === "CANCEL_NOT_SENT") {
-							cancelled.delete(id);
-						}
-					});
-				},
-				random.int(0, ms),
-			);
+		if (!random.chance(0.3)) {
+			return q;
 		}
+		const controller = random.chance(0.5) ? new AbortController() : null;
+		if (controller !== null) {
+			q.signal(controller.signal);
+		}
+		clock.timers.setTimeout(
+			() => {
+				cancelled.add(id);
+				if (controller !== null) {
+					controller.abort();
+					return;
+				}
+				void Promise.resolve(q.cancel()).catch((e: any) => {
+					if (e && e.code === "CANCEL_NOT_SENT") {
+						cancelled.delete(id);
+					}
+				});
+			},
+			random.int(0, ms),
+		);
 		return q;
 	}
 
@@ -313,7 +324,7 @@ async function simulate(seed: number) {
 	function misdirected(kind: string, id: number, promise: unknown): Promise<unknown> {
 		return Promise.resolve(promise).catch((e: any) => {
 			if (e && e.code === "57014" && !cancelled.has(id)) {
-				violations.push(kind + " " + id + " was canceled, but no cancel request named it");
+				violations.push(kind + " " + id + " was canceled, but a cancel request for it wasn't sent");
 			}
 			throw e;
 		});
@@ -374,13 +385,13 @@ async function simulate(seed: number) {
 						random.chance(0.5) && new Promise((r) => clock.timers.setTimeout(r, random.int(0, 50)))
 					);
 				})
-				.then(
-					() =>
-						n !== k &&
+				.then(() => {
+					if (n !== k) {
 						violations.push(
 							"cursor " + id + " of scope " + scope + " got " + n + " rows, expected " + k,
-						),
-				);
+						);
+					}
+				});
 		}
 		return sql`select ${id}::int as id, ${scope}::int as scope`.then(expect(kind, id, scope, 1));
 	}
@@ -482,10 +493,11 @@ async function simulate(seed: number) {
 							n += rows.length;
 							return check(rows);
 						})
-						.then(
-							() =>
-								n !== k && violations.push("cursor " + id + " got " + n + " rows, expected " + k),
-						),
+						.then(() => {
+							if (n !== k) {
+								violations.push("cursor " + id + " got " + n + " rows, expected " + k);
+							}
+						}),
 				),
 			);
 		}
