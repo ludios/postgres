@@ -392,15 +392,14 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return sent.length + pending.length + settling + made;
 		},
 		/**
-		 * Whether an exchange that must run alone, such as a cursor or a stream, is in flight, or
-		 * waits in `pending` for what is in flight to end (see release()), or a cancel request holds
-		 * the connection (see `held`). The pool pipelines nothing onto an exclusive connection. A
-		 * query of its lease (if it has one) still comes to it, and waits in `pending` until that
-		 * exchange has ended and no cancel request holds the connection (while a COPY's stream is
-		 * open, queue() fails it instead)
+		 * Whether an exchange that must run alone, such as a cursor or a stream, is in flight, or a
+		 * cancel request holds the connection (see `held`). The pool pipelines nothing onto an
+		 * exclusive connection. A query of its lease (if it has one) still comes to it, and waits in
+		 * `pending` until that exchange has ended and no cancel request holds the connection (while a
+		 * COPY's stream is open, queue() fails it instead)
 		 */
 		get exclusive() {
-			return (!!blocker && exclusive(blocker)) || cancelling > 0 || pending.some((x) => x.alone);
+			return (!!blocker && exclusive(blocker)) || cancelling > 0;
 		},
 		/**
 		 * Whether a cancel request holds the connection: until the server has handled the request,

@@ -571,14 +571,80 @@ test("A query given .signal() waits for what is in flight on its connection, so 
 	expect([code, count]).toEqual(["57014", 0]);
 });
 
-test("A query given .signal() doesn't hold back the queries after it while another connection can take them", async () => {
-	await using sql = postgres({ ...options, max: 2, idle_timeout: null, queue_timeout: 0.15 });
-	const busy = [sql`select pg_sleep(0.4)`.execute(), sql`select pg_sleep(0.4)`.execute()];
+test("A query given .signal() waits in the pool's queue without holding back the queries that can be pipelined", async () => {
+	await using sql = postgres({ ...options, max: 2, idle_timeout: null, queue_timeout: 1 });
+	// Opens both connections
+	await Promise.all([sql`select pg_sleep(0.05)`, sql`select pg_sleep(0.05)`]);
+	const busy = [sql`select pg_sleep(2)`.execute(), sql`select pg_sleep(2)`.execute()];
 	await delay(50);
-	const signaled = sql`select 1 as signaled`.signal(new AbortController().signal).execute(),
-		plain = sql`select 1 as plain`.execute();
-	expect([(await signaled)[0].signaled, (await plain)[0].plain]).toEqual([1, 1]);
+	// Waits for a connection with nothing in flight, longer than queue_timeout
+	const signaled = sql`select 1 as signaled`.signal(new AbortController().signal).then(
+			() => "ran",
+			(e) => e.code,
+		),
+		plain = sql`select 1 as plain`.then(
+			(x) => x[0].plain,
+			(e) => e.code,
+		);
+	expect([await signaled, await plain]).toEqual(["QUEUE_TIMEOUT", 1]);
 	await Promise.all(busy);
+});
+
+test("A waiting reserve() doesn't hold back the queries that can be pipelined", async () => {
+	await using sql = postgres({ ...options, max: 2, idle_timeout: null, queue_timeout: 1 });
+	await Promise.all([sql`select pg_sleep(0.05)`, sql`select pg_sleep(0.05)`]);
+	const busy = [sql`select pg_sleep(2)`.execute(), sql`select pg_sleep(2)`.execute()];
+	await delay(50);
+	const reserving = sql.reserve().then(
+		(reserved) => reserved.release(),
+		(e) => e.code,
+	);
+	await delay(10);
+	const plain = sql`select 1 as plain`.execute();
+	await delay(50);
+	// `connection` is internal: the connection that the pool gave the query, if it gave it one
+	const placed = !!(plain as any).connection;
+	expect([placed, await reserving, (await plain)[0].plain]).toEqual([true, "QUEUE_TIMEOUT", 1]);
+	await Promise.all(busy);
+});
+
+test("A query given .signal() gets a connection while the queries behind it keep coming", async () => {
+	await using sql = postgres({ ...options, max: 2, idle_timeout: null });
+	await Promise.all([sql`select pg_sleep(0.05)`, sql`select pg_sleep(0.05)`]);
+	const busy = [sql`select pg_sleep(0.2)`.execute(), sql`select pg_sleep(0.2)`.execute()];
+	await delay(20);
+	let ran: number | null = null;
+	const started = performance.now(),
+		signaled = sql`select 1 as starving`.signal(new AbortController().signal).then(() => {
+			ran = performance.now() - started;
+		}),
+		// Enough work to keep both connections busy for 3 s, if it could be pipelined on both
+		stream: Promise<unknown>[] = [];
+	for (let i = 0; i < 60; i++) {
+		if (ran !== null) {
+			break;
+		}
+		stream.push(sql`select pg_sleep(0.1)`.execute());
+		await delay(25);
+	}
+	await signaled;
+	await Promise.all([...busy, ...stream]);
+	expect(ran).toBeLessThan(1000);
+}, 20_000);
+
+test("A query given .signal() runs on the first connection that has nothing in flight", async () => {
+	await using sql = postgres({ ...options, max: 2, scheduler: false, idle_timeout: null });
+	await Promise.all([sql`select pg_sleep(0.05)`, sql`select pg_sleep(0.05)`]);
+	const long = sql`select pg_sleep(2)`.execute();
+	await delay(20);
+	const short = sql`select pg_sleep(0.1)`.execute();
+	await delay(20);
+	// Each connection has one query in flight; the second's ends first
+	const started = performance.now();
+	await sql`select 1 as first_free`.signal(new AbortController().signal);
+	const ms = performance.now() - started;
+	await Promise.all([long, short]);
+	expect(ms).toBeLessThan(1000);
 });
 
 test("A canceled run doesn't teach the scheduler that its statement is quick", async () => {

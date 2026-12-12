@@ -172,11 +172,13 @@ function compared(ops: Operation[]) {
 				break;
 			}
 		}
+		got.push([...queue]);
+		want.push([...model]);
 	}
 	return [got, want];
 }
 
-test("Queue gives what a plain array gives, for any pushes, shifts, peeks, removes and takes, also once it compacts", async () => {
+test("Queue gives what a plain array gives, for any pushes, shifts, peeks, removes, takes and iterations, also once it compacts", async () => {
 	fc.assert(
 		fc.property(fc.array(operation, { maxLength: 60 }), (ops) => {
 			const [got, want] = compared(ops);
