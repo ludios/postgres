@@ -415,6 +415,10 @@ export class Types {
 		});
 	}
 
+	/**
+	 * @returns the parser of the type `oid`: its own; else, for a domain, its base type's; else, for
+	 *   an array, one that parses each element; else one that gives the text as it is
+	 */
 	parser(oid: number): Parser {
 		if (oid in this.parsers) {
 			return this.parsers[oid];
@@ -436,6 +440,10 @@ export class Types {
 		return identity;
 	}
 
+	/**
+	 * @returns the serializer of the type `oid`: its own; else, for a domain, its base type's; else,
+	 *   for an array, one that serializes each element; else the one for a value of an unknown type
+	 */
 	serializer(oid: number): Serializer {
 		if (oid in this.serializers) {
 			return this.serializers[oid];
@@ -457,6 +465,11 @@ export class Types {
 		return string;
 	}
 
+	/**
+	 * Learns the arrays and the domains of the database, and the OIDs of the types that the
+	 * application gave by name.
+	 * @param run - runs a query text on the database
+	 */
 	load(run: Run) {
 		return Promise.all([this.#fetched(run), this.#named.length && this.#names(run)]);
 	}

@@ -155,7 +155,7 @@ export type Ready = {
 	cancel: () => ReturnType<typeof cancel>;
 	/** How long the attempt took, from before the socket connected to ReadyForQuery, in ms */
 	elapsed: number;
-	/** How the server authenticated the connection: Auth()'s `method` */
+	/** How the server authenticated the connection: Auth's `method` */
 	auth: string;
 	/**
 	 * "verified" (TLS, and the certificate checked), "unverified" (TLS, but not checked), "on"
@@ -540,6 +540,12 @@ class Auth {
 	 */
 	method = "not asked";
 
+	/**
+	 * @param user - the role to log in as
+	 * @param pass - the password, or a function that gives it
+	 * @param binding - the `channel_binding` option
+	 * @param socket - the connection's socket, whose certificate SCRAM's channel binding hashes
+	 */
 	constructor({
 		user,
 		pass,
@@ -559,7 +565,7 @@ class Auth {
 
 	/**
 	 * @param x - an authentication message of the server
-	 * @returns the message that answers it; null if it needs no answer
+	 * @returns the message that answers it; null if the server's message doesn't need an answer
 	 */
 	async respond(x: Buffer) {
 		const type = x.readInt32BE(5);
@@ -596,6 +602,11 @@ class Auth {
 						: unsupported(type);
 	}
 
+	/**
+	 * Starts SCRAM: chooses a mechanism of those that the server offers.
+	 * @param x - AuthenticationSASL
+	 * @returns the SASLInitialResponse
+	 */
 	#start(x: Buffer) {
 		const offered = x.toString("utf8", 9).split("\0"),
 			certificate =
@@ -631,6 +642,10 @@ class Auth {
 		);
 	}
 
+	/**
+	 * @param x - AuthenticationSASLContinue, with the server's nonce, salt and iteration count
+	 * @returns the SASLResponse, with the client's proof that it knows the password
+	 */
 	#proceed(x: Buffer, password_text: string) {
 		const res = x
 				.toString("utf8", 9)
@@ -697,6 +712,10 @@ class Auth {
 		);
 	}
 
+	/**
+	 * Checks the server's proof that it knows the password too; throws if it is wrong.
+	 * @param x - AuthenticationSASLFinal
+	 */
 	#finish(x: Buffer): null {
 		if (!this.#signature || x.toString("utf8", 9).split("\0", 1)[0].slice(2) !== this.#signature) {
 			throw Errors.generic(
@@ -709,6 +728,10 @@ class Auth {
 		return null;
 	}
 
+	/**
+	 * Accepts AuthenticationOk; throws if the server ended SCRAM without its proof, or if the channel
+	 * binding that the options require was not done.
+	 */
 	#ok(): null {
 		if (!this.#verified) {
 			throw Errors.generic(

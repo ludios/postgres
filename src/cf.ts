@@ -87,7 +87,7 @@ class Stream extends EventEmitter {
 	#closed = false;
 	/** How many writes the socket has not finished */
 	#pending = 0;
-	/** Whether the server has sent anything, or the socket carries no TLS: see #handshake() */
+	/** Whether the server has sent anything, or the socket doesn't carry TLS: see #handshake() */
 	#answered: boolean;
 
 	/**
@@ -108,6 +108,10 @@ class Stream extends EventEmitter {
 		void this.#read();
 	}
 
+	/**
+	 * Writes `data`, in pieces of at most `chunk` bytes.
+	 * @returns whether the caller may write more now; if not, it is to wait for "drain"
+	 */
 	write(data: Buffer) {
 		if (this.#closed) {
 			return false;
@@ -120,6 +124,7 @@ class Stream extends EventEmitter {
 		return this.#pending < 16;
 	}
 
+	/** Writes `data`, if given, and then closes the socket's writing side. */
 	end(data?: Buffer) {
 		if (data) {
 			this.write(data);
@@ -202,6 +207,11 @@ class Stream extends EventEmitter {
 		this.emit("close");
 	}
 
+	/**
+	 * @param error - what failed, if something did
+	 * @returns the error to emit: `error`, if the server has sent something already; otherwise
+	 *   TLS_HANDSHAKE_FAILED, with `error` as its cause
+	 */
 	#handshake(error?: unknown) {
 		if (this.#answered) {
 			return error;

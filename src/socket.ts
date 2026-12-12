@@ -167,7 +167,7 @@ function connect(
 export class Socket {
 	ondata = noop;
 	ondrain = noop;
-	/** Called once, when the socket has closed, with the error that closed it (if any) */
+	/** Called once, when the socket has closed or failed, with its first error; null if it had none */
 	onclose = noop;
 	/** The net.Socket, or (since upgrade()) the TLSSocket on it */
 	#socket: RawSocket;
@@ -230,12 +230,14 @@ export class Socket {
 		return this.#upgraded;
 	}
 
+	/** @returns the server's certificate, in DER; null if the socket has none */
 	certificate() {
 		const socket = this.#socket,
 			cert = typeof socket.getPeerCertificate === "function" && socket.getPeerCertificate();
 		return (cert && cert.raw) || null;
 	}
 
+	/** @returns whether the caller may write more now: false once closed, or until `ondrain` is called */
 	write(chunk: Buffer | string) {
 		return !this.#closed && this.#socket.write(chunk);
 	}
@@ -298,6 +300,7 @@ export class Socket {
 		}
 	}
 
+	/** @param reason - the error that `onclose` gets, unless the socket had an error before */
 	destroy(reason?: Error) {
 		if (reason && !this.#failure) {
 			this.#failure = reason;
@@ -305,6 +308,7 @@ export class Socket {
 		this.#socket.destroy();
 	}
 
+	/** @param seconds - how long the socket idles before TCP keepalive probes it; null or 0 changes nothing */
 	keep_alive(seconds: number | null) {
 		if (seconds && this.#socket.setKeepAlive) {
 			this.#socket.setKeepAlive(true, 1000 * seconds);
