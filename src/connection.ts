@@ -1071,9 +1071,9 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		if (entry) {
 			learned(entry, x.statement, params, columns);
 		}
-		// The statement that `x` parsed: its entry's, or else the unnamed one. `x.statement.name` may
-		// be another name by now, because a connection that the server refuses the name on renames
-		// the statement for the whole pool (see failed()).
+		// The name that `x` parsed the statement under: its entry's, or else "" (the unnamed
+		// statement). `x.statement.name` is the name that the pool gives to the next Parse, and
+		// failed() on another connection may have changed it since `x` wrote its Parse.
 		run(x, entry ? entry.name : "", serialize(params, built, entry || {}));
 	}
 
@@ -2032,6 +2032,12 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		notify_ready();
 	}
 
+	/**
+	 * Settles exchange `x`, which the server has finished answering (or which wrote nothing, or whose
+	 * connection closed). Its query, or the caller of a describe, gets `x.own` if `x` has one, or
+	 * else what failed() makes of `x.error`, or else the result. Before that, the cache forgets the
+	 * statement that `x` failed to prepare.
+	 */
 	function settle(x: Exchange) {
 		if (x.kind === "internal") {
 			return;
@@ -2047,16 +2053,17 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return;
 		}
 
+		// Whatever `x` settles with, and before unfence() lets other exchanges be written: an entry
+		// left in the cache would stay "parsing", so a later query of the statement would either
+		// throw STATEMENT_PENDING or bind a statement that `x` didn't prepare
+		if (x.kind === "query" && unparsed(x)) {
+			drop(x.entry);
+		}
 		const { query } = x,
 			origin = cursor_of(x),
 			waiting = (x.kind === "query" || x.kind === "step") && x.suspended;
 		if (origin && (x.own || x.error || !waiting)) {
 			unfence(origin);
-		}
-		// Whatever `x` settles with: an entry left in the cache would stay "parsing", and no later
-		// query could use its statement on this connection
-		if (x.kind === "query" && x.entry && unparsed(x)) {
-			drop(x.entry);
 		}
 
 		if (x.own) {
@@ -2648,10 +2655,10 @@ function usable(entry: Entry, statement: Statement): entry is Entry & { oids: nu
 
 /**
  * @param x - a query exchange that was written
- * @returns whether the server may not have the statement that `x` prepares: `x` prepares one, and
- *   no ParseComplete has come for it
+ * @returns whether `x` prepares the statement of its entry, and a ParseComplete hasn't come for
+ *   it: the server may not have the statement that `x` parsed
  */
-function unparsed(x: QueryExchange) {
+function unparsed(x: QueryExchange): x is QueryExchange & { entry: Entry } {
 	return x.prepares && x.entry !== null && x.entry.state === "parsing";
 }
 
