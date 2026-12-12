@@ -1522,21 +1522,17 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 				if (c.lease === x) {
 					c.lease = null;
 				}
+				// Before the event, whose subscribers may make the pool place a query: until the lease's
+				// queries have ended, and its transaction too, the connection must not take one (see
+				// usable() and onready())
+				if (!c.closed) {
+					c.releasing = x.kind;
+				}
 				event("release", c, { kind: job.kind });
 				if (c.closed) {
 					return;
 				}
-
-				if (c.inflight) {
-					c.releasing = x.kind;
-					return;
-				}
-
-				if (c.status === "I") {
-					onready(c);
-				} else {
-					released_open(c, x.kind);
-				}
+				onready(c);
 			},
 			onclose(error) {
 				x.error = error;

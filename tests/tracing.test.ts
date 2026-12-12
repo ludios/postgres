@@ -212,6 +212,36 @@ test("Tracing: the pool publishes open, lease, release, idle and close", async (
 	]).toEqual([["open", "idle", "lease", "release", "close"], []]);
 });
 
+test("A query that a release event's subscriber makes the pool place doesn't join the released lease's transaction", async () => {
+	await using sql = postgres({ ...options, max: 1, idle_timeout: null });
+	await sql`create table release_leak (x int)`;
+	const reserved = await sql.reserve();
+	await reserved`begin`;
+	const sleeping = reserved`select pg_sleep(0.2)`.execute(),
+		decoy = sql`select 1 as decoy`.execute(),
+		inserting = sql`insert into release_leak values (1)`.execute();
+	decoy.catch(() => {});
+	// Both wait for the reserved connection
+	await delay(20);
+	// The cancel removes a waiting query, so the pool places what waits behind it
+	const subscriber = (message: any) => {
+		if (message.event === "release") {
+			void decoy.cancel();
+		}
+	};
+	dc.subscribe("postgres:pool", subscriber);
+	try {
+		reserved.release();
+		await sleeping;
+		await inserting;
+	} finally {
+		dc.unsubscribe("postgres:pool", subscriber);
+	}
+	const [{ count }] = await sql`select count(*)::int as count from release_leak`;
+	await sql`drop table release_leak`;
+	expect(count).toBe(1);
+});
+
 test("Tracing: the pool publishes idle only for a connection with nothing in flight and no lease", async () => {
 	const { messages, stop } = listen("postgres:pool");
 	await using sql = postgres({ ...options, max: 1 });
