@@ -1,4 +1,4 @@
-Which porsager/postgres (`origin/master`) fixes since the fork point 2279b5d51f4e are in this fork. Reviewed through upstream b093f908ad19 (v4.3.0) on 2026-12-10; the next check starts with `git fetch origin && git log b093f908ad19..origin/master`.
+Which porsager/postgres (`origin/master`) fixes since the fork point 2279b5d51f4e are in this fork. Reviewed through upstream b093f908ad19 (v4.3.0) on 2026-12-10; the next check starts with `git fetch origin && git log b093f908ad19..origin/master`. Checked again on 2026-12-12: `origin/master` hadn't moved. `origin/v3` (3.4.x backports) is reviewed through 501f4c16e067 (3.4.11): its two fixes are already here (the `raw` one is ported; tests/queries.test.ts and tests/transactions.test.ts already cover a query that fails to build), so also run `git log 501f4c16e067..origin/v3`.
 
 The fork can't cherry-pick (TypeScript, oxfmt, vitest), so each port is a rewrite whose commit message says "Ported from upstream's SHA (#issue)": `git log --grep "Ported from upstream"`. CHANGELOG.md's v4.0.0 "Fixed" section lists the ports of 2026-12-10.
 
