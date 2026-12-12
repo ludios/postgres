@@ -293,6 +293,24 @@ test("A cursor on a reserved connection keeps its rows from a query made while i
 	]);
 });
 
+test("A query made on a reserved connection while a cursor runs waits until the cursor has finished", async () => {
+	await using sql = postgres(options);
+	using reserved = await sql.reserve();
+	const order: string[] = [];
+	const cursor = reserved`select generate_series(1, 6) as x`.cursor(2, async (rows) => {
+		order.push("batch " + rows.map((r) => r.x).join());
+		await delay(20);
+	});
+	cursor.catch(() => {});
+	while (!order.length) {
+		await delay(2);
+	}
+	// Not awaited in the cursor's callback: the two would then wait for each other
+	const query = reserved`select 'q1' as a`.then(([{ a }]) => order.push(a));
+	await Promise.all([cursor, query]);
+	expect(order).toEqual(["batch 1,2", "batch 3,4", "batch 5,6", "q1"]);
+});
+
 test("A cursor that outlives its transaction is rejected instead of running in the next one", async () => {
 	await using sql = postgres({ ...options, max: 1 });
 	await sql`create table test (a int)`;
