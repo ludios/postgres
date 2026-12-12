@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import * as fc from "fast-check";
-import { Types } from "../../src/types.ts";
+import { Types, binary_decoder, infer, text_decoder } from "../../src/types.ts";
 
 const types = Types({}),
 	parse = (oid: number, x: string) => types.parser(oid)(x),
@@ -157,7 +157,7 @@ test("Infer types with the v3 rules, and arrays as their array type", async () =
 			{},
 			[new Date()],
 			[],
-		].map(types.infer),
+		].map(infer),
 	).toEqual([1184, 17, 17, 16, 16, 20, 0, 0, 0, 0, 1185, 0]);
 });
 
@@ -364,7 +364,7 @@ const utc_types = Types({ infer: false });
  */
 function decoded(oid: number, text: string) {
 	const { x, start, end } = embedded(text);
-	return utc_types.decoder(oid, utc_types.parser(oid))!(x, start, end);
+	return text_decoder(oid, utc_types.parser(oid))!(x, start, end);
 }
 
 const instants = fc.date({
@@ -420,8 +420,8 @@ test("Decode the timestamps of the years 1000 to 9999 without their text", async
 					};
 				}
 				expect([
-					utc_types.decoder(1184, utc_types.parser(1184))!(zoned.x, zoned.start, zoned.end),
-					utc_types.decoder(1114, utc_types.parser(1114))!(plain.x, plain.start, plain.end),
+					text_decoder(1184, utc_types.parser(1184))!(zoned.x, zoned.start, zoned.end),
+					text_decoder(1114, utc_types.parser(1114))!(plain.x, plain.start, plain.end),
 				]).toEqual([t, t]);
 			},
 		),
@@ -453,9 +453,7 @@ test("Decode infinity, BC, years past 9999 and offsets in seconds through the te
 });
 
 test("Read a timestamp as local time with its text parser, which has no decoder", async () => {
-	expect([Types({ infer: true }).decoder(1114, Types({ infer: true }).parser(1114))]).toEqual([
-		null,
-	]);
+	expect([text_decoder(1114, Types({ infer: true }).parser(1114))]).toEqual([null]);
 });
 
 /**
@@ -554,7 +552,7 @@ test("Decode int2, int4 and bool arrays in binary as their text parsers parse th
 			fc.property(arrays_of(element), (xs) => {
 				const bytes = binary_array_bytes(xs, write),
 					x = Buffer.concat([Buffer.from("12345"), bytes, Buffer.from("67890")]);
-				expect(binary_decoder(utc_types, oid)(x, 5, 5 + bytes.length)).toEqual(
+				expect(binary_of(utc_types, oid)(x, 5, 5 + bytes.length)).toEqual(
 					utc_types.parser(oid)(array_text(xs, show)),
 				);
 			}),
@@ -567,7 +565,7 @@ test("Decode bytea in binary as its text parser parses the hex text", async () =
 	fc.assert(
 		fc.property(fc.uint8Array({ maxLength: 64 }), (bytes) => {
 			const x = Buffer.concat([Buffer.from("12345"), bytes, Buffer.from("67890")]),
-				value = binary_decoder(utc_types, 17)(x, 5, 5 + bytes.length);
+				value = binary_of(utc_types, 17)(x, 5, 5 + bytes.length);
 			// A copy, as the read buffer is reused
 			x.fill(0);
 			expect(value).toEqual(utc_types.parser(17)("\\x" + Buffer.from(bytes).toString("hex")));
@@ -583,7 +581,7 @@ test("Decode arrays with a lower bound other than 1 without the bounds, as their
 		),
 	);
 	expect([
-		binary_decoder(utc_types, 1007)(bytes, 0, bytes.length),
+		binary_of(utc_types, 1007)(bytes, 0, bytes.length),
 		utc_types.parser(1007)("[0:1]={5,6}"),
 	]).toEqual([
 		[5, 6],
@@ -604,8 +602,8 @@ function custom_types(oid: number) {
  * @param oid - the type of a column
  * @returns the decoder of the binary format that a column of type `oid` gets, or null
  */
-function binary_decoder(pool_types: ReturnType<typeof Types>, oid: number) {
-	return pool_types.binary(oid, pool_types.parser(oid))!;
+function binary_of(pool_types: ReturnType<typeof Types>, oid: number) {
+	return binary_decoder(oid, pool_types.parser(oid))!;
 }
 
 test("Read as text the types without a binary decoder, and those whose parser or elements' parser is not the built-in one", async () => {
@@ -621,19 +619,19 @@ test("Read as text the types without a binary decoder, and those whose parser or
 	replaced.parsers[17] = String;
 	replaced.parsers[23] = String;
 	expect([
-		binary_decoder(utc_types, 25),
-		binary_decoder(utc_types, 23),
-		binary_decoder(utc_types, 1009),
-		binary_decoder(utc_types, 1016),
-		binary_decoder(custom_types(1007), 1007),
-		binary_decoder(custom_types(23), 1007),
-		binary_decoder(custom_types(17), 17),
-		binary_decoder(named, 1007),
-		binary_decoder(replaced, 17),
-		binary_decoder(replaced, 1007),
-		typeof binary_decoder(replaced, 1005),
-		typeof binary_decoder(custom_types(23), 1005),
-		typeof binary_decoder(serialize_only, 1007),
+		binary_of(utc_types, 25),
+		binary_of(utc_types, 23),
+		binary_of(utc_types, 1009),
+		binary_of(utc_types, 1016),
+		binary_of(custom_types(1007), 1007),
+		binary_of(custom_types(23), 1007),
+		binary_of(custom_types(17), 17),
+		binary_of(named, 1007),
+		binary_of(replaced, 17),
+		binary_of(replaced, 1007),
+		typeof binary_of(replaced, 1005),
+		typeof binary_of(custom_types(23), 1005),
+		typeof binary_of(serialize_only, 1007),
 	]).toEqual([
 		null,
 		null,

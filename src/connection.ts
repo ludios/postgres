@@ -12,6 +12,7 @@ import type { Options } from "./index.ts";
 import type { Ready } from "./startup.ts";
 import type { Built } from "./build.ts";
 import type { Failure } from "./errors.ts";
+import { binary_decoder, text_decoder } from "./types.ts";
 import type { Types, Serializer } from "./types.ts";
 import { now, channels, listened } from "./diagnostics.ts";
 import {
@@ -296,10 +297,7 @@ type Shape = {
 };
 
 /** What the pool gives a connection: the type registry's functions, and the pool's callbacks */
-export type Events = Pick<
-	ReturnType<typeof Types>,
-	"parser" | "decoder" | "binary" | "serializer"
-> & {
+export type Events = Pick<ReturnType<typeof Types>, "parser" | "serializer"> & {
 	// Method signatures: TypeScript checks their parameters bivariantly, so that the pool's callbacks
 	// may take the Pooled connection that it made out of the Connection.
 	/** Called once the connection may take queries again */
@@ -962,7 +960,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		let binary: Entry["binary"] = null;
 		for (let i = 0; i < columns.length; i++) {
 			// The parser that the column has as text, so that the decoder gives what it would
-			const decode = events.binary(columns[i].type, columns[i].parser);
+			const decode = binary_decoder(columns[i].type, columns[i].parser);
 			if (decode) {
 				binary = binary || { columns: columns.slice(), formats: columns.map(() => 0) };
 				binary.columns[i] = { ...columns[i], decode };
@@ -1746,7 +1744,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		return {
 			name: transform.column.from ? transform.column.from(name) : name,
 			parser: parser.identity ? null : parser,
-			decode: events.decoder(type, parser),
+			decode: text_decoder(type, parser),
 			table,
 			number,
 			type,

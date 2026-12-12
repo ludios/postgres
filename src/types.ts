@@ -377,11 +377,8 @@ export function Types(
 
 	return {
 		parser,
-		decoder,
-		binary,
 		serializer,
 		load,
-		infer,
 		resolve,
 		named: named.length > 0,
 		parsers,
@@ -395,22 +392,6 @@ export function Types(
 	 */
 	function resolve(type: number | string) {
 		return typeof type === "string" ? (oids.get(type) ?? 0) : type;
-	}
-
-	/**
-	 * @param oid - the type of a column
-	 * @param parse - the parser that the column's values get, as text; null or undefined for none
-	 * @returns a decoder `(x, start, end) => value` of the column's values in the binary format,
-	 *   which gives what `parse` gives for the text; or null, if the column is read as text: a type
-	 *   without such a decoder, or one whose parser, or whose elements' parser, is not the built-in
-	 *   one (such as one from options.types or sql.options.parsers)
-	 */
-	function binary(oid: number, parse: Parser | null | undefined) {
-		if (oid === 17) {
-			return parse === types.bytea.parse ? binary_bytea : null;
-		}
-		const array = binary_arrays[oid];
-		return array && parse && parse.element === array[0] ? array[1] : null;
 	}
 
 	function register(xs: Record<string, PostgresType> | PostgresType[]) {
@@ -441,7 +422,7 @@ export function Types(
 			const [element, delimiter] = elements[oid],
 				parse = parser(element);
 			const array: Parser = (x) => parse_array(x, parse === identity ? null : parse, delimiter);
-			// So that binary() can tell which parser the elements get
+			// So that binary_decoder() can tell which parser the elements get
 			array.element = parse;
 			return (parsers[oid] = array);
 		}
@@ -543,11 +524,27 @@ export function Types(
 
 /**
  * @param oid - the type of a column
+ * @param parse - the parser that the column's values get, as text; null or undefined for none
+ * @returns a decoder `(x, start, end) => value` of the column's values in the binary format,
+ *   which gives what `parse` gives for the text; or null, if the column is read as text: a type
+ *   without such a decoder, or one whose parser, or whose elements' parser, is not the built-in
+ *   one (such as one from options.types or sql.options.parsers)
+ */
+export function binary_decoder(oid: number, parse: Parser | null | undefined) {
+	if (oid === 17) {
+		return parse === types.bytea.parse ? binary_bytea : null;
+	}
+	const array = binary_arrays[oid];
+	return array && parse && parse.element === array[0] ? array[1] : null;
+}
+
+/**
+ * @param oid - the type of a column
  * @param parse - the parser that the column's values get, as text
  * @returns a function `(x, start, end) => value` that gives what `parse` would, but straight
  *   from the bytes of the text in `x`; or null, if only `parse` can read the values
  */
-function decoder(oid: number, parse: Parser | undefined) {
+export function text_decoder(oid: number, parse: Parser | undefined) {
 	if (parse === number && (oid === 21 || oid === 23 || oid === 26)) {
 		return integer;
 	}

@@ -227,8 +227,6 @@ export function Pool(options: Options, types: ReturnType<typeof Types>) {
 		waiting = new Queue<Job>(queue_emptied),
 		events = {
 			parser: types.parser,
-			decoder: types.decoder,
-			binary: types.binary,
 			serializer: types.serializer,
 			onready,
 			onclose,
