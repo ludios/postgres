@@ -23,25 +23,43 @@
 //   object literal; make it an arrow function first.
 // - "call of a function held in a field": the function gets the instance as its `this`; for a
 //   function of the application's, read the field into a local first.
+// - "assignment to a parameter": the parameter's field is then the only copy, which the
+//   constructor uses too. A destructuring assignment to a parameter is not noticed.
+// - "comment dropped": a comment that the class has no place for; put it back by hand.
 // - every comment that it changed, since a name may mean something else in a comment.
+//
+// What it does not report, so check the diff for it:
+//
+// - An initializer that reads no member becomes a field's initializer, which runs before every
+//   statement of the constructor. If the order matters (a counter, a clock, a side effect), move
+//   the assignment into the constructor.
+// - A comment at the end of a line goes above the member that follows it.
+// - A method read off the returned variable (`self.method` as a value), or off the object by a
+//   caller in another file. oxlint's `typescript/unbound-method` reports these.
 //
 // What it leaves to a person: the type of a field that the constructor assigns is printed as the
 // checker infers it, which is often long (name the type); `new` at the call sites, and
 // `ReturnType<typeof FUNCTION>` in types; the docstrings of the class and of its constructor (the
-// function's own docstring stays above the class); and oxfmt.
+// function's own docstring stays above the class); and oxfmt. Then the typecheck, the lint and
+// the tests say what else is wrong: the script does not check what it wrote.
 //
-// It handles a function declared at the top level of the file that returns an object literal,
-// or a variable that holds one. For anything else (a function that returns a function, a closure
-// nested in another), first bring it to that shape by hand.
+// It handles a function declared at the top level of the file, whose body has one `return` at its
+// own top level, of an object literal or of a variable that was declared with one. For anything
+// else (a function that returns a function, a closure nested in another), first bring it to that
+// shape by hand.
 //
-// It needs the compiler API of TypeScript 5 (the package `typescript5`), which TypeScript 7 does
-// not have.
+// It needs the compiler API of TypeScript 5 (the package `typescript5`), which the `typescript`
+// package here (7.0) does not have. Node runs it as it is (see package.json's devEngines).
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript5";
 
-const [file_arg, fn_name, ...flags] = process.argv.slice(2),
-	report_only = flags.includes("--report"),
+const [file_arg, fn_name, ...flags] = process.argv.slice(2);
+if (!file_arg || !fn_name || flags.some((x) => x !== "--report")) {
+	// A misspelt --report must not rewrite the file
+	throw new Error("Usage: node CODEMOD FILE FUNCTION [--report]");
+}
+const report_only = flags.length > 0,
 	file = path.resolve(file_arg),
 	root = path.resolve(import.meta.dirname, "..");
 
@@ -52,24 +70,41 @@ const config = ts.parseJsonConfigFileContent(
 );
 const program = ts.createProgram([file], config.options),
 	checker = program.getTypeChecker(),
-	sf = program.getSourceFile(file)!,
+	source = program.getSourceFile(file);
+if (!source) {
+	throw new Error(file + " can't be read as a source file");
+}
+const sf = source,
 	text = sf.text;
 
+// The declaration with the body: an overload signature has the name too
 const F = sf.statements.find(
-	(s): s is ts.FunctionDeclaration => ts.isFunctionDeclaration(s) && s.name?.text === fn_name,
+	(s): s is ts.FunctionDeclaration =>
+		ts.isFunctionDeclaration(s) && s.name?.text === fn_name && !!s.body,
 );
 if (!F || !F.body) {
-	throw new Error("no top-level function " + fn_name);
+	throw new Error(file + " doesn't declare a function " + fn_name + " at its top level");
+}
+if (F.asteriskToken || F.modifiers?.some((x) => x.kind === ts.SyntaxKind.AsyncKeyword)) {
+	throw new Error(fn_name + " is async or a generator, which a constructor can't be");
 }
 const body = F.body;
 
-const notes: string[] = [];
-/** Records something for a person to look at, with the line of `node`. */
+const notes: { pos: number; text: string }[] = [];
+/**
+ * Records something for a person to look at.
+ * @param pos - where it is in the file
+ * @param what - what it is
+ * @param code - the code or the comment there, of which the note shows the start
+ */
+function note_at(pos: number, what: string, code: string) {
+	const { line, character } = sf.getLineAndCharacterOfPosition(pos),
+		excerpt = code.slice(0, 60).replace(/\s+/g, " ");
+	notes.push({ pos, text: `${line + 1}:${character + 1} ${what}: ${excerpt}` });
+}
+/** Records something for a person to look at (`what`) about `node`. */
 function note(node: ts.Node, what: string) {
-	const { line, character } = sf.getLineAndCharacterOfPosition(node.getStart());
-	notes.push(
-		`${line + 1}:${character + 1} ${what}: ${node.getText().slice(0, 60).replace(/\s+/g, " ")}`,
-	);
+	note_at(node.getStart(), what, node.getText());
 }
 
 type Member = {
@@ -113,7 +148,7 @@ let self_literal: ts.ObjectLiteralExpression | null = null,
 	self_decl: ts.VariableDeclaration | null = null;
 const returned = body.statements.find(ts.isReturnStatement);
 if (!returned || !returned.expression) {
-	throw new Error("no return statement at the top level of " + fn_name);
+	throw new Error(fn_name + " doesn't return a value at the top level of its body");
 }
 for (const s of body.statements) {
 	if (ts.isVariableStatement(s)) {
@@ -139,6 +174,13 @@ for (const s of body.statements) {
 		}
 	} else if (s.pos > returned.pos) {
 		note(s, "statement after the return");
+	} else if (
+		ts.isTypeAliasDeclaration(s) ||
+		ts.isInterfaceDeclaration(s) ||
+		ts.isClassDeclaration(s) ||
+		ts.isEnumDeclaration(s)
+	) {
+		note(s, "declaration that stays in the constructor, where the fields and methods can't see it");
 	}
 }
 if (ts.isObjectLiteralExpression(returned.expression)) {
@@ -156,6 +198,12 @@ for (const p of literal.properties) {
 		if (m) {
 			m.public = true;
 			m.field = true;
+			if (!m.constant) {
+				note(
+					p,
+					"the returned object had a copy of this variable; the class exposes the variable itself",
+				);
+			}
 		} else {
 			note(p, "shorthand property that is not a member");
 		}
@@ -175,10 +223,8 @@ function member_of(id: ts.Identifier) {
 			ts.isGetAccessor(parent) ||
 			ts.isSetAccessor(parent) ||
 			ts.isPropertySignature(parent) ||
-			ts.isMethodSignature(parent) ||
-			ts.isBindingElement(parent)) &&
-			(parent as { propertyName?: ts.Node; name: ts.Node }).name === id &&
-			!ts.isBindingElement(parent)) ||
+			ts.isMethodSignature(parent)) &&
+			parent.name === id) ||
 		(ts.isBindingElement(parent) && parent.propertyName === id)
 	) {
 		return null;
@@ -220,6 +266,10 @@ const is_function_like = (n: ts.Node) =>
 function context(id: ts.Node): "ctor" | "closure" | "foreign" {
 	let inside_function = false;
 	for (let n = id.parent; n && n !== F; n = n.parent) {
+		// A nested class's field initializer or static block has that class's `this`
+		if (ts.isPropertyDeclaration(n) || ts.isClassStaticBlockDeclaration(n)) {
+			return "foreign";
+		}
 		if (!is_function_like(n)) {
 			continue;
 		}
@@ -238,11 +288,29 @@ function context(id: ts.Node): "ctor" | "closure" | "foreign" {
 	return inside_function ? "closure" : "ctor";
 }
 
+/** @returns whether the code assigns to `id` there: with `=`, a compound assignment, `++` or `--` */
+function assigned(id: ts.Identifier) {
+	const p = id.parent;
+	if (ts.isBinaryExpression(p)) {
+		const op = p.operatorToken.kind;
+		return (
+			p.left === id && op >= ts.SyntaxKind.FirstAssignment && op <= ts.SyntaxKind.LastAssignment
+		);
+	}
+	return (
+		(ts.isPrefixUnaryExpression(p) || ts.isPostfixUnaryExpression(p)) &&
+		(p.operator === ts.SyntaxKind.PlusPlusToken || p.operator === ts.SyntaxKind.MinusMinusToken)
+	);
+}
+
 // First pass: which variables and parameters must be fields, and what needs a person
 const references: { id: ts.Identifier; m: Member; where: ReturnType<typeof context> }[] = [];
 function visit(n: ts.Node) {
 	if (n.kind === ts.SyntaxKind.ThisKeyword) {
 		note(n, "the function already uses `this`");
+	}
+	if (ts.isReturnStatement(n) && n !== returned && n.expression && context(n) === "ctor") {
+		note(n, "return of a value in what becomes the constructor");
 	}
 	if (ts.isIdentifier(n)) {
 		if (n.text === "arguments") {
@@ -269,23 +337,12 @@ function visit(n: ts.Node) {
 					note(n, "method used as a value (shorthand)");
 				}
 			}
-			if (
-				(m.kind === "var" || m.kind === "param") &&
-				ts.isCallExpression(n.parent) &&
-				n.parent.expression === n &&
-				where !== "ctor"
-			) {
-				note(n, "call of a function held in a field (it gets the instance as `this`)");
-			}
 			if (ts.isTypeQueryNode(n.parent)) {
 				note(n, "`typeof` of a member in a type");
 			}
-			if (
-				m.kind === "param" &&
-				ts.isBinaryExpression(n.parent) &&
-				n.parent.left === n &&
-				n.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken
-			) {
+			if (m.kind === "param" && assigned(n)) {
+				// The field is then the only copy: see access()
+				m.constant = false;
 				note(n, "assignment to a parameter");
 			}
 		}
@@ -293,15 +350,27 @@ function visit(n: ts.Node) {
 	ts.forEachChild(n, visit);
 }
 for (const p of F.parameters) {
+	// The name too: a destructuring pattern may have defaults that read members
+	visit(p.name);
 	if (p.initializer) {
 		visit(p.initializer);
 	}
 }
 visit(body);
-// A variable that the constructor's code changes is a field wherever it is read
+// Every inner function becomes a method, and the returned object becomes `this`
 for (const m of members.values()) {
 	if (m.kind === "function" || m.kind === "self") {
 		m.field = true;
+	}
+}
+// Now that it is known which variables and parameters are fields
+for (const { id, m, where } of references) {
+	const p = id.parent,
+		called =
+			(ts.isCallExpression(p) && p.expression === id) ||
+			(ts.isTaggedTemplateExpression(p) && p.tag === id);
+	if (called && (m.kind === "var" || m.kind === "param") && access(m, where) !== m.name) {
+		note(id, "call of a function held in a field (it gets the instance as `this`)");
 	}
 }
 
@@ -310,7 +379,9 @@ function access(m: Member, where: "ctor" | "closure" | "foreign") {
 	if (m.kind === "self") {
 		return "this";
 	}
-	if (!m.field || (m.kind === "param" && where === "ctor")) {
+	// The constructor reads a parameter itself, unless something assigns to the parameter: then the
+	// field is the only copy, so that a method sees what the constructor assigned
+	if (!m.field || (m.kind === "param" && where === "ctor" && m.constant)) {
 		return m.name;
 	}
 	return (m.public ? "this." : "this.#") + m.name;
@@ -335,7 +406,9 @@ for (const { id, m, where } of references) {
 }
 // Comments name members too: `name()` for a function, and a name in backticks for a variable.
 // Each change is printed, for a person to read: a name may mean something else in a comment.
-const comment_changes: string[] = [];
+const comment_changes: string[] = [],
+	// Start → end of every comment of the file
+	comment_ranges = new Map<number, number>();
 {
 	const module_names = new Set<string>();
 	for (const s of sf.statements) {
@@ -362,18 +435,17 @@ const comment_changes: string[] = [];
 			private_fields.add(m.name);
 		}
 	}
-	const ranges = new Map<number, number>();
 	const gather = (n: ts.Node) => {
 		for (const r of ts.getLeadingCommentRanges(text, n.getFullStart()) || []) {
-			ranges.set(r.pos, r.end);
+			comment_ranges.set(r.pos, r.end);
 		}
 		for (const r of ts.getTrailingCommentRanges(text, n.getEnd()) || []) {
-			ranges.set(r.pos, r.end);
+			comment_ranges.set(r.pos, r.end);
 		}
 		n.getChildren().forEach(gather);
 	};
 	gather(sf);
-	for (const [pos, end] of ranges) {
+	for (const [pos, end] of comment_ranges) {
 		const comment = text.slice(pos, end),
 			inside = pos >= F.getStart() && end <= F.end;
 		const add = (index: number, name: string, why: string) => {
@@ -422,7 +494,7 @@ function render(pos: number, end: number) {
 	return out + text.slice(at, end);
 }
 
-/** @returns whether the code from `pos` to `end` reads a member (so it can't be a field's initializer) */
+/** @returns whether the code of `n` reads a member (so it can't be a field's initializer) */
 function depends(n: ts.Node) {
 	return references.some((r) => r.id.pos >= n.pos && r.id.end <= n.end);
 }
@@ -434,7 +506,12 @@ const type_of = (n: ts.Node) =>
 		ts.TypeFormatFlags.NoTruncation | ts.TypeFormatFlags.UseAliasDefinedOutsideCurrentScope,
 	);
 
-/** @returns the comments before `n`, each on its own line */
+/**
+ * @param pos - where a node's leading trivia starts
+ * @param start - where the node itself starts
+ * @returns the comments between them as they are written, with a line break after them; "" if
+ *   there are none
+ */
 const comments = (pos: number, start: number) => {
 	const c = render(pos, start).trim();
 	return c ? c + "\n" : "";
@@ -466,9 +543,13 @@ function public_member(p: ts.ObjectLiteralElementLike) {
 	const name = p.name.getText(),
 		init = p.initializer;
 	if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
+		if (ts.isFunctionExpression(init) && init.name) {
+			note(init, "function expression whose own name is dropped");
+		}
 		const is_async = init.modifiers?.some((x) => x.kind === ts.SyntaxKind.AsyncKeyword)
 				? "async "
 				: "",
+			star = ts.isFunctionExpression(init) && init.asteriskToken ? "*" : "",
 			params = render(init.parameters.pos, init.parameters.end),
 			type_params = init.typeParameters
 				? "<" + render(init.typeParameters.pos, init.typeParameters.end) + ">"
@@ -477,7 +558,7 @@ function public_member(p: ts.ObjectLiteralElementLike) {
 			block = ts.isBlock(init.body)
 				? render(init.body.getStart(), init.body.end)
 				: "{\nreturn " + render(init.body.getStart(), init.body.end) + ";\n}";
-		publics.push(`${lead}${is_async}${name}${type_params}(${params})${returns} ${block}`);
+		publics.push(`${lead}${is_async}${star}${name}${type_params}(${params})${returns} ${block}`);
 		return;
 	}
 	if (depends(init)) {
@@ -492,7 +573,7 @@ function public_member(p: ts.ObjectLiteralElementLike) {
 for (const p of F.parameters) {
 	// The type as the parameter's annotation writes it, where it has one
 	const written = (name: ts.Identifier) => {
-		if (name === p.name && p.type) {
+		if (name === p.name && p.type && !p.questionToken) {
 			return p.type.getText();
 		}
 		if (p.type && ts.isTypeLiteralNode(p.type) && name.parent.parent === p.name) {
@@ -510,8 +591,10 @@ for (const p of F.parameters) {
 		if (ts.isIdentifier(name)) {
 			const m = members.get(checker.getSymbolAtLocation(name)!)!;
 			if (m.field) {
-				fields.push(`readonly #${m.name}: ${written(name)};`);
-				ctor.push(`this.#${m.name} = ${m.name};`);
+				fields.push(
+					`${m.constant ? "readonly " : ""}${m.public ? "" : "#"}${m.name}: ${written(name)};`,
+				);
+				ctor.push(`${access(m, "closure")} = ${m.name};`);
 			}
 			return;
 		}
@@ -559,7 +642,7 @@ for (const s of body.statements) {
 			init = d.initializer ? render(d.initializer.getStart(), d.initializer.end) : null;
 		if (!ts.isIdentifier(d.name)) {
 			// A destructuring: the constructor keeps it, and copies what must be a field
-			ctor.push(`${lead}${keyword} ${d.name.getText()}${type} = ${init};`);
+			ctor.push(`${lead}${keyword} ${render(d.name.getStart(), d.name.end)}${type} = ${init};`);
 			const copy = (name: ts.BindingName) => {
 				if (ts.isIdentifier(name)) {
 					const m = members.get(checker.getSymbolAtLocation(name)!)!;
@@ -603,18 +686,6 @@ if (F.type) {
 	note(F.type, "the function's return type is dropped");
 }
 
-console.error(notes.join("\n"));
-console.error(comment_changes.map((x) => "comment " + x).join("\n"));
-console.error(`${comment_changes.length} comment changes`);
-console.error(
-	`${members.size} members: ` +
-		`${[...members.values()].filter((m) => m.kind === "function").length} methods, ` +
-		`${fields.length} fields, ${references.length} references`,
-);
-if (report_only) {
-	process.exit(0);
-}
-
 const modifiers = (F.modifiers || []).map((m) => m.getText()).join(" "),
 	type_params = F.typeParameters
 		? "<" + text.slice(F.typeParameters.pos, F.typeParameters.end) + ">"
@@ -631,4 +702,24 @@ const modifiers = (F.modifiers || []).map((m) => m.getText()).join(" "),
 		methods.join("\n\n") +
 		"\n}";
 
-fs.writeFileSync(file, render(0, F.getStart()) + out + render(F.end, text.length));
+// A comment is kept only where it leads a statement, a declarator or a property that is emitted
+// (or is inside one). The others are reported: those above the `return`, above the declaration of
+// the returned variable, above a shorthand property that names a member, and before a closing brace.
+for (const [pos, end] of comment_ranges) {
+	if (pos >= F.getStart() && end <= F.end && !out.includes(render(pos, end))) {
+		note_at(pos, "comment dropped", text.slice(pos, end));
+	}
+}
+
+notes.sort((a, b) => a.pos - b.pos);
+console.error(notes.map((x) => x.text).join("\n"));
+console.error(comment_changes.map((x) => "comment " + x).join("\n"));
+console.error(`${comment_changes.length} comment changes`);
+console.error(
+	`${members.size} members: ` +
+		`${[...members.values()].filter((m) => m.kind === "function").length} methods, ` +
+		`${fields.length} fields, ${references.length} references`,
+);
+if (!report_only) {
+	fs.writeFileSync(file, render(0, F.getStart()) + out + render(F.end, text.length));
+}
