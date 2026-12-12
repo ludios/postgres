@@ -1,7 +1,7 @@
 import { EventEmitter } from "events";
 import tls from "tls";
 import { expect, test, vi } from "vitest";
-import { Socket, secured, reads_onread } from "../../src/socket.ts";
+import { open_socket, secured, reads_onread } from "../../src/socket.ts";
 import type { RawSocket } from "../../src/socket.ts";
 import type { Options } from "../../src/index.ts";
 import { port_of } from "../helpers.ts";
@@ -27,7 +27,7 @@ function fake() {
 }
 
 /**
- * @returns `x` as a pool's options, for Socket() and secured(), which read only a few of them; with
+ * @returns `x` as a pool's options, for open_socket() and secured(), which read only a few of them; with
  *   `onread: true` unless `x` says otherwise, as parse_options() gives
  */
 const opts = (x: Partial<Options>) => ({ onread: true, ...x }) as Options;
@@ -36,7 +36,7 @@ test("An upgrade to TLS checks the certificate against an IP host, not localhost
 	// Node 22 and 24 check against `localhost` when neither `host` nor `servername` is given
 	const connect = vi.spyOn(tls, "connect").mockImplementation(() => fake() as any);
 	try {
-		const socket = await Socket(opts({ socket: () => fake() }), "127.0.0.1", 5432);
+		const socket = await open_socket(opts({ socket: () => fake() }), "127.0.0.1", 5432);
 		void socket.upgrade();
 		expect(connect.mock.calls[0][0]).toMatchObject({ host: "127.0.0.1", servername: undefined });
 	} finally {
@@ -66,7 +66,7 @@ test("A socket of the application's stays serial after an upgrade to TLS", async
 		return secure as any;
 	});
 	try {
-		const socket = await Socket(
+		const socket = await open_socket(
 			opts({ socket: () => Object.assign(fake(), { serial: true }) }),
 			"localhost",
 			5432,
@@ -80,13 +80,13 @@ test("A socket of the application's stays serial after an upgrade to TLS", async
 
 test("Socket takes the user socket", async () => {
 	const raw = fake(),
-		socket = await Socket(opts({ socket: () => raw }), "localhost", 5432);
+		socket = await open_socket(opts({ socket: () => raw }), "localhost", 5432);
 	expect(socket.raw === raw).toBe(true);
 });
 
 test("Socket passes data, drain and writes through", async () => {
 	const raw = fake(),
-		socket = await Socket(opts({ socket: async () => raw }), "localhost", 5432),
+		socket = await open_socket(opts({ socket: async () => raw }), "localhost", 5432),
 		got: string[] = [];
 	socket.ondata = (x) => got.push(x.toString());
 	socket.ondrain = () => got.push("drain");
@@ -98,7 +98,7 @@ test("Socket passes data, drain and writes through", async () => {
 
 test("Socket closes once with the error that came before", async () => {
 	const raw = fake(),
-		socket = await Socket(opts({ socket: () => raw }), "localhost", 5432),
+		socket = await open_socket(opts({ socket: () => raw }), "localhost", 5432),
 		closes: unknown[] = [];
 	socket.onclose = (x) => closes.push(x && x.code);
 	raw.emit("error", Object.assign(new Error("reset"), { code: "ECONNRESET" }));
@@ -109,7 +109,7 @@ test("Socket closes once with the error that came before", async () => {
 
 test("Socket does not write after close", async () => {
 	const raw = fake(),
-		socket = await Socket(opts({ socket: () => raw }), "localhost", 5432);
+		socket = await open_socket(opts({ socket: () => raw }), "localhost", 5432);
 	raw.emit("close", false);
 	expect([socket.write(Buffer.from("x")), raw.written.length, socket.closed]).toEqual([
 		false,
@@ -120,7 +120,7 @@ test("Socket does not write after close", async () => {
 
 test("Socket pause and resume reach the user socket", async () => {
 	const raw = fake(),
-		socket = await Socket(opts({ socket: () => raw }), "localhost", 5432);
+		socket = await open_socket(opts({ socket: () => raw }), "localhost", 5432);
 	socket.pause();
 	const paused = raw.paused;
 	socket.resume();
@@ -129,7 +129,7 @@ test("Socket pause and resume reach the user socket", async () => {
 
 test("Socket rejects when the user socket fails", async () => {
 	expect(
-		await Socket(
+		await open_socket(
 			opts({
 				socket: () => {
 					throw new Error("nope");
@@ -146,8 +146,8 @@ test("Socket reads plain TCP through a shared buffer unless onread is false", as
 		server = net.createServer((x) => x.end());
 	await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
 	const port = port_of(server),
-		shared = await Socket(opts({ ssl: false }), "127.0.0.1", port),
-		stream = await Socket(opts({ ssl: false, onread: false }), "127.0.0.1", port);
+		shared = await open_socket(opts({ ssl: false }), "127.0.0.1", port),
+		stream = await open_socket(opts({ ssl: false, onread: false }), "127.0.0.1", port);
 	shared.destroy();
 	stream.destroy();
 	server.close();

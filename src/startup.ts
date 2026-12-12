@@ -2,8 +2,8 @@ import crypto from "crypto";
 import fs from "fs";
 import * as p from "./protocol.ts";
 import type { Backend } from "./protocol.ts";
-import { Socket, secured, secure_options } from "./socket.ts";
-import type { RawSocket } from "./socket.ts";
+import { open_socket, secured, secure_options } from "./socket.ts";
+import type { RawSocket, Socket } from "./socket.ts";
 import type { Options } from "./index.ts";
 import { Errors } from "./errors.ts";
 import { guarded, log, notice as log_notice, once, reason, target, tls_refused } from "./log.ts";
@@ -23,11 +23,8 @@ const R = 82,
 	D = 68,
 	Z = 90;
 
-/** A socket as socket.ts wraps it */
-type Connected = Awaited<ReturnType<typeof Socket>>;
-
 /** Lets the pool stop the attempts of `open`, and destroy the sockets that they opened. */
-export type Signal = { aborted: boolean; sockets: Set<Connected> };
+export type Signal = { aborted: boolean; sockets: Set<Socket> };
 
 export async function open(
 	options: Options,
@@ -140,7 +137,7 @@ function actual(want: string | null, { readOnly, standby }: Ready["attributes"])
 
 /** A connection that is ready for queries, as attempt() resolves it */
 export type Ready = {
-	socket: Connected;
+	socket: Socket;
 	/** What the socket had read after ReadyForQuery, which the connection's frames get first */
 	rest: Buffer;
 	/** The backend's key data; null if the server sent none before ReadyForQuery (PostgreSQL always does) */
@@ -179,7 +176,7 @@ function attempt(options: Options, host: string | null, port: number, signal: Si
 			setTimeout(() => give_up(fail("CONNECT_TIMEOUT")), options.connect_timeout * 1000);
 
 		// The socket, once connected; the raw socket while it connects
-		let opened: Connected | null = null,
+		let opened: Socket | null = null,
 			raw: RawSocket | null = null,
 			settled = false;
 
@@ -231,7 +228,7 @@ function attempt(options: Options, host: string | null, port: number, signal: Si
 		}
 
 		async function session() {
-			const socket = await Socket(options, host, port, (x) => (raw = x));
+			const socket = await open_socket(options, host, port, (x) => (raw = x));
 			opened = socket;
 			if (settled || signal.aborted) {
 				socket.destroy();
@@ -256,7 +253,7 @@ function attempt(options: Options, host: string | null, port: number, signal: Si
 			return startup(socket, user, options.database || user);
 		}
 
-		function startup(socket: Connected, user: string, database: string) {
+		function startup(socket: Socket, user: string, database: string) {
 			return new Promise<Ready>((succeed, refuse) => {
 				const stored = () =>
 						pgpass(options, options.path ? "localhost" : host, port, database, user) || "",
@@ -407,7 +404,7 @@ function attempt(options: Options, host: string | null, port: number, signal: Si
 	});
 }
 
-async function negotiate(socket: Connected, options: Options) {
+async function negotiate(socket: Socket, options: Options) {
 	if (!secured(options) || socket.negotiated) {
 		return;
 	}
@@ -449,7 +446,7 @@ function cancel(options: Options, host: string | null, port: number, { pid, secr
 
 	return new Promise<void>((resolve, reject) => {
 		// The socket, once connected; the raw socket while it connects
-		let opened: Connected | null = null,
+		let opened: Socket | null = null,
 			raw: RawSocket | null = null,
 			settled = false;
 		const timer =
@@ -465,7 +462,7 @@ function cancel(options: Options, host: string | null, port: number, { pid, secr
 		);
 
 		async function send() {
-			const socket = await Socket(options, host, port, (x) => (raw = x));
+			const socket = await open_socket(options, host, port, (x) => (raw = x));
 			opened = socket;
 			// Before the CancelRequest is written, a close means that it never will be
 			socket.onclose = (error) =>
@@ -527,7 +524,7 @@ class Auth {
 	readonly #user: string;
 	readonly #pass: Options["pass"];
 	readonly #binding: Options["channel_binding"];
-	readonly #socket: Connected;
+	readonly #socket: Socket;
 	// The client nonce of SCRAM, made now, as one authentication needs at most one
 	readonly #nonce = crypto.randomBytes(18).toString("base64");
 	#signature: string | undefined;
@@ -552,7 +549,7 @@ class Auth {
 		user: string;
 		pass: Options["pass"];
 		binding: Options["channel_binding"];
-		socket: Connected;
+		socket: Socket;
 	}) {
 		this.#user = user;
 		this.#pass = pass;

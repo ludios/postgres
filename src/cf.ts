@@ -58,7 +58,7 @@ export async function socket(options: Options, host: string, port: number): Prom
 		}
 	}
 
-	// A Stream has what wrap() (socket.ts) reads of a net.Socket
+	// A Stream has what the Socket class (socket.ts) reads of a net.Socket
 	return new Stream(raw, secure, host, port) as unknown as RawSocket;
 }
 
@@ -66,8 +66,8 @@ const ssl_request = Buffer.from([0, 0, 0, 8, 4, 210, 22, 47]),
 	chunk = 16384;
 
 /**
- * A Cloudflare Workers socket that looks like a net.Socket, as far as wrap() (socket.ts) reads one:
- * it emits "data", "drain", "error" and "close"
+ * A Cloudflare Workers socket that looks like a net.Socket, as far as the Socket class (socket.ts)
+ * reads one: it emits "data", "drain", "error" and "close"
  */
 class Stream extends EventEmitter {
 	/** Whether the socket carries TLS */

@@ -29,8 +29,8 @@ const noop = (..._: any[]) => {},
 	>();
 
 /**
- * A net.Socket as connect() sets it up, with the properties that wrap() reads. Cloudflare Workers
- * imitate it (cf.ts).
+ * A net.Socket as connect() sets it up, with the properties that the Socket class reads.
+ * Cloudflare Workers imitate it (cf.ts).
  */
 export type RawSocket = net.Socket & {
 	/** Whether `onread` reads into one buffer that is reused, so that a chunk kept must be copied */
@@ -57,7 +57,12 @@ export type RawSocket = net.Socket & {
 	getPeerCertificate?: tls.TLSSocket["getPeerCertificate"];
 };
 
-export async function Socket(
+/**
+ * Opens a socket to the server: the application's (`options.socket`), if it gives one.
+ * @param track - called with a socket of our own as soon as it exists, before it has connected
+ * @returns the socket, wrapped
+ */
+export async function open_socket(
 	options: Options,
 	host: string | null,
 	port: number,
@@ -67,7 +72,7 @@ export async function Socket(
 		? await options.socket(options, host, port)
 		: await connect(options, host, port, track);
 
-	return wrap(raw, host);
+	return new Socket(raw, host);
 }
 
 export function secure_options(ssl: Options["ssl"]) {
@@ -155,143 +160,194 @@ function connect(
 	});
 }
 
-function wrap(socket: RawSocket, host: string | null) {
-	// Read before upgrade() puts a TLSSocket, which doesn't have it, in place of `socket`
-	const serial = workers || socket.serial === true;
-	let closed = false,
-		failure: Error | null = null,
-		// Whether upgrade() has put TLS on the socket
-		upgraded = false;
+/**
+ * A connected socket, as the startup and the connection use it: it calls `ondata`, `ondrain` and
+ * `onclose` (one function each, which its user assigns), and can put TLS on itself
+ */
+export class Socket {
+	ondata = noop;
+	ondrain = noop;
+	/** Called once, when the socket has closed, with the error that closed it (if any) */
+	onclose = noop;
+	/** The net.Socket, or (since upgrade()) the TLSSocket on it */
+	#socket: RawSocket;
+	readonly #host: string | null;
+	readonly #serial: boolean;
+	#closed = false;
+	#failure: Error | null = null;
+	/** Whether upgrade() has put TLS on the socket */
+	#upgraded = false;
 
-	if (socket.shared) {
-		socket.ondata = data;
-	}
-
-	const x = {
-		ondata: noop,
-		ondrain: noop,
-		onclose: noop,
-		get raw() {
-			return socket;
-		},
-		get closed() {
-			return closed;
-		},
-		get shared() {
-			return socket.shared === true;
-		},
-		get negotiated() {
-			return socket.secure === true || socket.negotiated === true;
-		},
-		get serial() {
-			return serial;
-		},
-		/**
-		 * Whether the socket carries TLS: since upgrade(), as `secure` says, or (a socket of the
-		 * application's, which says nothing in `secure`) as `negotiated` says
-		 */
-		get encrypted() {
-			return upgraded || (socket.secure !== undefined ? socket.secure : socket.negotiated === true);
-		},
-		/** Whether upgrade() put the TLS on the socket, so the TLS options say how the certificate was checked */
-		get upgraded() {
-			return upgraded;
-		},
-		certificate() {
-			const cert = typeof socket.getPeerCertificate === "function" && socket.getPeerCertificate();
-			return (cert && cert.raw) || null;
-		},
-		write: (chunk: Buffer | string) => !closed && socket.write(chunk),
-		upgrade,
-		pause: () => socket.pause(),
-		resume: () => socket.resume(),
-		ref: () => socket.ref && socket.ref(),
-		unref: () => socket.unref && socket.unref(),
-		end(chunk?: Buffer | string) {
-			if (!closed) {
-				if (chunk) {
-					socket.end(chunk);
-				} else {
-					socket.end();
-				}
-			}
-		},
-		destroy(reason?: Error) {
-			if (reason && !failure) {
-				failure = reason;
-			}
-			socket.destroy();
-		},
-		keep_alive(seconds: number | null) {
-			if (seconds && socket.setKeepAlive) {
-				socket.setKeepAlive(true, 1000 * seconds);
-			}
-		},
-	};
-
-	listen();
-	return x;
-
-	function listen() {
-		socket.on("data", data);
-		socket.on("drain", drain);
-		socket.on("error", error);
-		socket.on("close", close);
-	}
-
-	function unlisten() {
-		socket.off("data", data);
-		socket.off("drain", drain);
-		socket.off("error", error);
-		socket.off("close", close);
-	}
-
-	function data(buffer: Buffer) {
-		x.ondata(buffer);
-	}
-	function drain() {
-		x.ondrain();
-	}
-	function error(err: Error) {
-		if (!failure) {
-			failure = err;
+	/**
+	 * @param socket - a connected socket
+	 * @param host - the server's host, which upgrade() checks the certificate against; null for a
+	 *   Unix socket
+	 */
+	constructor(socket: RawSocket, host: string | null) {
+		this.#socket = socket;
+		this.#host = host;
+		// Read before upgrade() puts a TLSSocket, which doesn't have it, in place of `socket`
+		this.#serial = workers || socket.serial === true;
+		if (socket.shared) {
+			socket.ondata = this.#data;
 		}
-		socket.destroy();
-		close();
+		this.#listen();
 	}
 
-	function close() {
-		if (closed) {
-			return;
-		}
-
-		closed = true;
-		x.onclose(failure);
+	get raw() {
+		return this.#socket;
 	}
 
-	function upgrade(options: tls.ConnectionOptions = {}) {
-		return new Promise<typeof x>((resolve, reject) => {
-			unlisten();
-			const secure = tls.connect({
-				socket,
-				// The name to check the certificate against when `servername` is left out, as for an IP
-				host: host ?? undefined,
-				servername: net.isIP(host || "") ? undefined : (host ?? undefined),
-				...options,
-			});
+	get closed() {
+		return this.#closed;
+	}
+
+	get shared() {
+		return this.#socket.shared === true;
+	}
+
+	get negotiated() {
+		return this.#socket.secure === true || this.#socket.negotiated === true;
+	}
+
+	get serial() {
+		return this.#serial;
+	}
+
+	/**
+	 * Whether the socket carries TLS: since upgrade(), as `secure` says, or (a socket of the
+	 * application's, which says nothing in `secure`) as `negotiated` says
+	 */
+	get encrypted() {
+		const socket = this.#socket;
+		return (
+			this.#upgraded || (socket.secure !== undefined ? socket.secure : socket.negotiated === true)
+		);
+	}
+
+	/** Whether upgrade() put the TLS on the socket, so the TLS options say how the certificate was checked */
+	get upgraded() {
+		return this.#upgraded;
+	}
+
+	certificate() {
+		const socket = this.#socket,
+			cert = typeof socket.getPeerCertificate === "function" && socket.getPeerCertificate();
+		return (cert && cert.raw) || null;
+	}
+
+	write(chunk: Buffer | string) {
+		return !this.#closed && this.#socket.write(chunk);
+	}
+
+	/**
+	 * Puts TLS on the socket.
+	 * @param options - the TLS options, which override the host and the server name
+	 * @returns this socket, once the TLS handshake is done
+	 */
+	upgrade(options: tls.ConnectionOptions = {}) {
+		return new Promise<Socket>((resolve, reject) => {
+			this.#unlisten();
+			const host = this.#host,
+				secure = tls.connect({
+					socket: this.#socket,
+					// The name to check the certificate against when `servername` is left out, as for an IP
+					host: host ?? undefined,
+					servername: net.isIP(host || "") ? undefined : (host ?? undefined),
+					...options,
+				});
+			const ready = () => {
+				secure.off("error", fail);
+				this.#socket = secure;
+				this.#upgraded = true;
+				this.#listen();
+				resolve(this);
+			};
 			const fail = (err: Error) => {
 				secure.off("secureConnect", ready);
 				reject(err);
 			};
-			function ready() {
-				secure.off("error", fail);
-				socket = secure;
-				upgraded = true;
-				listen();
-				resolve(x);
-			}
 			secure.once("secureConnect", ready);
 			secure.once("error", fail);
 		});
 	}
+
+	pause() {
+		return this.#socket.pause();
+	}
+
+	resume() {
+		return this.#socket.resume();
+	}
+
+	ref() {
+		return this.#socket.ref && this.#socket.ref();
+	}
+
+	unref() {
+		return this.#socket.unref && this.#socket.unref();
+	}
+
+	end(chunk?: Buffer | string) {
+		if (!this.#closed) {
+			if (chunk) {
+				this.#socket.end(chunk);
+			} else {
+				this.#socket.end();
+			}
+		}
+	}
+
+	destroy(reason?: Error) {
+		if (reason && !this.#failure) {
+			this.#failure = reason;
+		}
+		this.#socket.destroy();
+	}
+
+	keep_alive(seconds: number | null) {
+		if (seconds && this.#socket.setKeepAlive) {
+			this.#socket.setKeepAlive(true, 1000 * seconds);
+		}
+	}
+
+	#listen() {
+		this.#socket.on("data", this.#data);
+		this.#socket.on("drain", this.#drain);
+		this.#socket.on("error", this.#error);
+		this.#socket.on("close", this.#close);
+	}
+
+	#unlisten() {
+		this.#socket.off("data", this.#data);
+		this.#socket.off("drain", this.#drain);
+		this.#socket.off("error", this.#error);
+		this.#socket.off("close", this.#close);
+	}
+
+	// The four listeners are fields, so that #unlisten() removes the functions that #listen() added
+	readonly #data = (buffer: Buffer) => {
+		this.ondata(buffer);
+	};
+
+	readonly #drain = () => {
+		this.ondrain();
+	};
+
+	readonly #error = (err: Error) => {
+		if (!this.#failure) {
+			this.#failure = err;
+		}
+		this.#socket.destroy();
+		this.#close();
+	};
+
+	readonly #close = () => {
+		if (this.#closed) {
+			return;
+		}
+
+		this.#closed = true;
+		this.onclose(this.#failure);
+	};
 }
