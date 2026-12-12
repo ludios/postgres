@@ -699,3 +699,28 @@ test("A statement whose Parse failed behind a query that left a transaction open
 		"ok",
 	]);
 });
+
+test("A statement that the server lost is prepared again when used, though the query that missed it was rejected for another reason", async () => {
+	await using sql = postgres({ ...options, max: 2, prepare: true });
+	// Holds one of the two connections, so that every query below runs on the other
+	using _held = await sql.reserve();
+	const query = (sql: ISql) => sql`select ${1}::int as x`,
+		code = (x: PromiseLike<unknown>) =>
+			x.then(
+				() => "ok",
+				(e) => e.code,
+			);
+	await query(sql);
+	await sql.unsafe("deallocate all");
+	// The line comment hides the transaction's start from the pool, which would otherwise run that
+	// query alone. The server answers the query behind it with 26000.
+	const before = await Promise.all([
+		code(sql.unsafe("start -- hidden\ntransaction")),
+		code(query(sql)),
+	]);
+	// A query in a transaction isn't run again after a 26000, so it must find the statement
+	expect([before, await code(sql.begin((sql) => query(sql)))]).toEqual([
+		["UNSAFE_TRANSACTION", "UNSAFE_TRANSACTION"],
+		"ok",
+	]);
+});

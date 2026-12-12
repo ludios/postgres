@@ -2036,7 +2036,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	 * Settles exchange `x`, which the server has finished answering (or which wrote nothing, or whose
 	 * connection closed). Its query, or the caller of a describe, gets `x.own` if `x` has one, or
 	 * else what failed() makes of `x.error`, or else the result. Before that, the cache forgets the
-	 * statement that `x` failed to prepare.
+	 * statement that `x` failed to prepare, or that the server didn't find when `x` bound it.
 	 */
 	function settle(x: Exchange) {
 		if (x.kind === "internal") {
@@ -2053,10 +2053,11 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return;
 		}
 
-		// Whatever `x` settles with, and before unfence() lets other exchanges be written: an entry
+		// Whatever `x` settles with, and before unfence() lets other exchanges be written. An entry
 		// left in the cache would stay "parsing", so a later query of the statement would either
-		// throw STATEMENT_PENDING or bind a statement that `x` didn't prepare
-		if (x.kind === "query" && unparsed(x)) {
+		// throw STATEMENT_PENDING or bind a statement that `x` didn't prepare; or it would stay
+		// "ready", so a later query would bind a statement that the server doesn't have
+		if (x.kind === "query" && (unparsed(x) || missed(x))) {
 			drop(x.entry);
 		}
 		const { query } = x,
@@ -2103,7 +2104,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 	/**
 	 * Fails exchange `x` with `error`, the server's; or runs a query again, for an error that a stale
 	 * cache entry caused. settle(), the caller, has already dropped the entry of a statement that
-	 * `x` failed to prepare.
+	 * `x` failed to prepare, or that the server didn't find.
 	 */
 	function failed(x: UserExchange | LocalExchange, error: Failure) {
 		if (x.kind !== "query") {
@@ -2144,15 +2145,7 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 			return;
 		}
 
-		// A 26000 that doesn't have a context (the `where` field) is taken to mean that the server
-		// didn't find the statement that `x` bound: the server's error for that doesn't have one. A
-		// 26000 with a context was raised in a function that ran before BindComplete, as an immutable
-		// function of constants does while the server plans the statement; running the query again
-		// would repeat what the function did that an error doesn't undo, such as advancing a sequence.
-		// (A function written in C can raise 26000 without a context, and is then taken for a missing
-		// statement.)
-		if (error.code === "26000" && !error.where) {
-			drop(entry);
+		if (missed(x)) {
 			again_or_fail(
 				x,
 				error,
@@ -2674,6 +2667,23 @@ function usable(entry: Entry, statement: Statement): entry is Entry & { oids: nu
  */
 function unparsed(x: QueryExchange): x is QueryExchange & { entry: Entry } {
 	return x.prepares && x.entry !== null && x.entry.state === "parsing";
+}
+
+/**
+ * @param x - a query exchange that the server has finished answering
+ * @returns whether the server didn't find the statement of the entry that `x` bound: the answer
+ *   was a 26000 before BindComplete, without a context (the `where` field), as the server's own
+ *   error for a missing statement is. After BindComplete, the server has found the statement, so a
+ *   26000 came from running the query (from a function that it calls, say). A 26000 with a context
+ *   was raised in a function that ran before BindComplete, as an immutable function of constants
+ *   does while the server plans the statement; running the query again would repeat what the
+ *   function did that an error doesn't undo, such as advancing a sequence. (A function written in C
+ *   can raise 26000 without a context, and is then taken for a missing statement.)
+ */
+function missed(x: QueryExchange): x is QueryExchange & { entry: Entry; error: Failure } {
+	return (
+		x.entry !== null && !x.bound && x.error !== null && x.error.code === "26000" && !x.error.where
+	);
 }
 
 /**
