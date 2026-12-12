@@ -2,7 +2,7 @@ On 2026-12-12 the user asked that every function which keeps state in its local 
 
 ## How, and what to check in a later conversion
 
-A codemod (not in the repository) rewrote each reference by the declaration that TypeScript's checker resolves it to (`typescript5` has the compiler API; `typescript` 7 does not). The fields' types, the constructors and the docstrings were then edited by hand. Three hazards:
+"Codemod that turns a closure into a class.ts", in this directory, rewrote each reference by the declaration that TypeScript's checker resolves it to (`typescript5` has the compiler API; `typescript` 7 does not). Its header says how to run it and what it leaves to a person: the fields' types, the constructors and the docstrings were edited by hand afterwards. tsconfig.json includes ai-notes/, so that `pnpm typecheck` and `pnpm lint` keep the script working. Three hazards, which the script reports:
 
 - A method used as a value loses its `this`. oxlint's `typescript/unbound-method` is on (through the `correctness` category) and catches it, also for `#private` methods. The fix is an arrow function that calls the method, or (for a listener that must be removed again) a field that holds an arrow function, as in Socket.
 - A reference inside a nested `function`, or inside a method of an object literal, has another `this`: make the function an arrow function. The Lease in `Pool.#grant()` and the options of a COPY's stream are such objects.

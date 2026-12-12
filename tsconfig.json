@@ -17,5 +17,5 @@
 		"verbatimModuleSyntax": true,
 		"strict": true
 	},
-	"include": ["src", "tests", "vitest.config.ts"]
+	"include": ["src", "tests", "ai-notes", "vitest.config.ts"]
 }
