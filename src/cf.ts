@@ -58,132 +58,164 @@ export async function socket(options: Options, host: string, port: number): Prom
 		}
 	}
 
-	// Stream() adds what wrap() (socket.ts) reads of a net.Socket
-	return Stream(raw, secure, host, port) as unknown as RawSocket;
+	// A Stream has what wrap() (socket.ts) reads of a net.Socket
+	return new Stream(raw, secure, host, port) as unknown as RawSocket;
 }
 
 const ssl_request = Buffer.from([0, 0, 0, 8, 4, 210, 22, 47]),
 	chunk = 16384;
 
-function Stream(raw: Socket, secure: boolean, host: string, port: number) {
-	// Looks like a net.Socket: the Object.assign below adds its properties.
-	const x: EventEmitter & Record<string, any> = new EventEmitter(),
-		writer = raw.writable.getWriter(),
-		reader = raw.readable.getReader();
+/**
+ * A Cloudflare Workers socket that looks like a net.Socket, as far as wrap() (socket.ts) reads one:
+ * it emits "data", "drain", "error" and "close"
+ */
+class Stream extends EventEmitter {
+	/** Whether the socket carries TLS */
+	readonly secure: boolean;
+	readonly negotiated = true;
+	// Hyperdrive hangs on a query that comes together with the rest of a described one
+	readonly serial = true;
+	destroyed = false;
+	readonly #raw: Socket;
+	readonly #host: string;
+	readonly #port: number;
+	readonly #writer: WritableStreamDefaultWriter<Uint8Array>;
+	readonly #reader: ReadableStreamDefaultReader<Uint8Array>;
+	#paused = false;
+	/** Resumes #read(), while it waits because the stream is paused */
+	#wake: (() => void) | null = null;
+	#closed = false;
+	/** How many writes the socket has not finished */
+	#pending = 0;
+	/** Whether the server has sent anything, or the socket carries no TLS: see #handshake() */
+	#answered: boolean;
 
-	let paused = false,
-		wake: (() => void) | null = null,
-		closed = false,
-		pending = 0,
-		answered = !secure;
-
-	const written = () => --pending === 0 && x.emit("drain");
-
-	Object.assign(x, {
-		secure,
-		negotiated: true,
-		// Hyperdrive hangs on a query that comes together with the rest of a described one
-		serial: true,
-		destroyed: false,
-		write(data: Buffer) {
-			if (closed) {
-				return false;
-			}
-
-			for (let i = 0; i < data.length; i += chunk) {
-				pending++;
-				writer.write(data.subarray(i, i + chunk)).then(written, fail);
-			}
-			return pending < 16;
-		},
-		end(data?: Buffer) {
-			if (data) {
-				x.write(data);
-			}
-			writer.close().catch(() => {});
-		},
-		destroy() {
-			x.destroyed = true;
-			raw.close().catch(() => {});
-			finish();
-		},
-		pause() {
-			paused = true;
-		},
-		resume() {
-			paused = false;
-			if (wake) {
-				wake();
-				wake = null;
-			}
-		},
-		setKeepAlive() {},
-		setNoDelay() {},
-	});
-
-	void read();
-	return x;
-
-	function resumed() {
-		return new Promise<void>((r) => (wake = r));
+	/**
+	 * @param raw - the open socket, after its TLS upgrade (if any)
+	 * @param secure - whether `raw` carries TLS
+	 * @param host - the server's host, for an error's message
+	 * @param port - the server's port, for an error's message
+	 */
+	constructor(raw: Socket, secure: boolean, host: string, port: number) {
+		super();
+		this.secure = secure;
+		this.#raw = raw;
+		this.#host = host;
+		this.#port = port;
+		this.#writer = raw.writable.getWriter();
+		this.#reader = raw.readable.getReader();
+		this.#answered = !secure;
+		void this.#read();
 	}
 
-	async function read() {
+	write(data: Buffer) {
+		if (this.#closed) {
+			return false;
+		}
+
+		for (let i = 0; i < data.length; i += chunk) {
+			this.#pending++;
+			this.#writer.write(data.subarray(i, i + chunk)).then(this.#written, this.#fail);
+		}
+		return this.#pending < 16;
+	}
+
+	end(data?: Buffer) {
+		if (data) {
+			this.write(data);
+		}
+		this.#writer.close().catch(() => {});
+	}
+
+	destroy() {
+		this.destroyed = true;
+		this.#raw.close().catch(() => {});
+		this.#finish();
+	}
+
+	pause() {
+		this.#paused = true;
+	}
+
+	resume() {
+		this.#paused = false;
+		if (this.#wake) {
+			this.#wake();
+			this.#wake = null;
+		}
+	}
+
+	setKeepAlive() {}
+
+	setNoDelay() {}
+
+	// The two handlers of each write's promise are fields, so that every write shares them
+	readonly #written = () => {
+		if (--this.#pending === 0) {
+			this.emit("drain");
+		}
+	};
+
+	readonly #fail = (error: unknown) => {
+		if (!this.#closed) {
+			this.emit("error", this.#handshake(error));
+		}
+		this.destroy();
+	};
+
+	#resumed() {
+		return new Promise<void>((r) => (this.#wake = r));
+	}
+
+	async #read() {
 		try {
 			while (true) {
-				if (paused) {
-					await resumed();
+				if (this.#paused) {
+					await this.#resumed();
 				}
-				const { value, done } = await reader.read();
+				const { value, done } = await this.#reader.read();
 
 				if (done) {
 					break;
 				}
 
-				answered = true;
-				x.emit("data", Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+				this.#answered = true;
+				this.emit("data", Buffer.from(value.buffer, value.byteOffset, value.byteLength));
 			}
 		} catch (error) {
-			if (!closed) {
-				x.emit("error", handshake(error));
+			if (!this.#closed) {
+				this.emit("error", this.#handshake(error));
 			}
 		}
-		finish();
+		this.#finish();
 	}
 
-	function fail(error: unknown) {
-		if (!closed) {
-			x.emit("error", handshake(error));
-		}
-		x.destroy();
-	}
-
-	function finish() {
-		if (closed) {
+	#finish() {
+		if (this.#closed) {
 			return;
 		}
 
-		if (!answered && !x.destroyed) {
-			x.emit("error", handshake());
+		if (!this.#answered && !this.destroyed) {
+			this.emit("error", this.#handshake());
 		}
-		closed = true;
-		x.emit("close");
+		this.#closed = true;
+		this.emit("close");
 	}
 
-	function handshake(error?: unknown) {
-		if (answered) {
+	#handshake(error?: unknown) {
+		if (this.#answered) {
 			return error;
 		}
 
-		answered = true;
+		this.#answered = true;
 
 		return Object.assign(
 			Errors.generic(
 				"TLS_HANDSHAKE_FAILED",
 				"The TLS connection to " +
-					host +
+					this.#host +
 					":" +
-					port +
+					this.#port +
 					" was lost before the server answered. " +
 					"Workers could not complete the TLS handshake, most often because the server certificate is not trusted by a public CA",
 			),
