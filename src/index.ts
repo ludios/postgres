@@ -932,13 +932,19 @@ const max_delay = 2 ** 31 - 1;
  *          whose delay is longer than `max_delay` after 1 ms instead
  */
 function default_timers() {
-	const set_timeout = setTimeout;
+	const set_timeout = setTimeout,
+		clear_timeout = clearTimeout,
+		set_immediate = setImmediate,
+		clear_immediate = clearImmediate;
+	// Each is a function of our own, which calls the global one as a plain function: the pool
+	// calls these as methods of this object, and a runtime may refuse a global timer function that
+	// is called as a method of anything but the global object
 	return {
 		setTimeout: (fn: (...args: any[]) => void, ms: number, ...args: any[]) =>
 			set_timeout(fn, Math.min(ms, max_delay), ...args),
-		clearTimeout,
-		setImmediate,
-		clearImmediate,
+		clearTimeout: (timer: Parameters<typeof clearTimeout>[0]) => clear_timeout(timer),
+		setImmediate: (fn: (...args: any[]) => void, ...args: any[]) => set_immediate(fn, ...args),
+		clearImmediate: (immediate: Parameters<typeof clearImmediate>[0]) => clear_immediate(immediate),
 		now: () => performance.now(),
 	};
 }
