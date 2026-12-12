@@ -757,7 +757,7 @@ await sql`
 
 #### BEGIN / COMMIT `await sql.begin([options = ''], fn) -> fn()`
 
-Use `sql.begin` to start a new transaction. Postgres.js will reserve a connection for the transaction and call the callback function with the transaction (named `tx` in the examples below), which makes queries as `sql` does, but in the transaction. A query that the callback makes with `sql` instead of `tx` runs outside the transaction, on another connection, so a callback that awaits it holds one connection while it waits for another. When as many such transactions as the pool has connections (`max`) wait at the same time, none of them ever gets its second connection: their callbacks never finish, and every later request waits too (unless `queue_timeout` is set). With `max: 1`, one such transaction is enough. `sql.begin` will resolve with the returned value from the callback function.
+Use `sql.begin` to start a new transaction. Postgres.js will reserve a connection for the transaction and call the callback function with the transaction (named `tx` in the examples below), which makes queries as `sql` does, but in the transaction. A query that the callback makes with `sql` instead of `tx` runs outside the transaction, on another connection, so a callback that awaits or returns it keeps its own connection while it waits for another. When every connection of the pool is kept by such a callback (or is otherwise in a transaction or reserved), none of their queries can be sent: the callbacks wait for the queries, the queries wait for the callbacks' connections, and every later request for a connection waits too. With `max: 1`, one such transaction is enough. With `queue_timeout`, each waiting query is rejected with `QUEUE_TIMEOUT` instead, and when a callback lets that error through, `sql.begin` rolls the transaction back and frees its connection. To avoid the wait, make the callback's queries with `tx`, or make the query before `sql.begin`. `sql.begin` will resolve with the returned value from the callback function.
 
 `BEGIN` is automatically sent with the optional options, and if anything fails `ROLLBACK` will be called so the connection can be released and execution can continue.
 
@@ -1155,7 +1155,7 @@ const sql = postgres('postgres://username:password@host:port/database', {
   max_lifetime         : null,          // Max lifetime in seconds (more info below)
   idle_timeout         : 0,             // Idle connection timeout in seconds
   connect_timeout      : 30,            // Connect timeout in seconds
-  queue_timeout        : 0,             // Seconds a query may wait for a connection, 0 for no limit
+  queue_timeout        : 0,             // Seconds a request may wait for a connection, 0 for no limit
   keep_alive           : 60,            // TCP keep-alive in seconds, 0 or null for none
   backoff              : fn,            // Seconds to wait before reconnecting, given how many attempts failed in a row
   prepare              : true,          // Automatic creation of prepared statements
