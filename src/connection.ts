@@ -355,7 +355,8 @@ export function Connection(ready: Ready, options: Options, events: Events) {
 		status = ready.status,
 		flushing = false,
 		closed: ReturnType<typeof Errors.connection> | null = null,
-		// Set by close() and by destroy(); its promise resolves once the socket has closed
+		// Set by close() and by destroy(). The promise of close() resolves once the socket has
+		// closed; the one that destroy() makes is resolved from the start, before the socket closes.
 		closing: PromiseWithResolvers<void> | null = null,
 		// Whether destroy() was called. If it was called before the socket closed, `closed` gets the
 		// code CONNECTION_DESTROYED; otherwise (also after close()), `closed` gets CONNECTION_CLOSED.
