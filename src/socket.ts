@@ -242,38 +242,6 @@ export class Socket {
 		return !this.#closed && this.#socket.write(chunk);
 	}
 
-	/**
-	 * Puts TLS on the socket.
-	 * @param options - the TLS options, which override the host and the server name
-	 * @returns this socket, once the TLS handshake is done
-	 */
-	upgrade(options: tls.ConnectionOptions = {}) {
-		return new Promise<Socket>((resolve, reject) => {
-			this.#unlisten();
-			const host = this.#host,
-				secure = tls.connect({
-					socket: this.#socket,
-					// The name to check the certificate against when `servername` is left out, as for an IP
-					host: host ?? undefined,
-					servername: net.isIP(host || "") ? undefined : (host ?? undefined),
-					...options,
-				});
-			const ready = () => {
-				secure.off("error", fail);
-				this.#socket = secure;
-				this.#upgraded = true;
-				this.#listen();
-				resolve(this);
-			};
-			const fail = (err: Error) => {
-				secure.off("secureConnect", ready);
-				reject(err);
-			};
-			secure.once("secureConnect", ready);
-			secure.once("error", fail);
-		});
-	}
-
 	pause() {
 		return this.#socket.pause();
 	}
@@ -315,6 +283,32 @@ export class Socket {
 		}
 	}
 
+	// The four listeners are fields, so that #unlisten() removes the functions that #listen() added
+	readonly #data = (buffer: Buffer) => {
+		this.ondata(buffer);
+	};
+
+	readonly #drain = () => {
+		this.ondrain();
+	};
+
+	readonly #close = () => {
+		if (this.#closed) {
+			return;
+		}
+
+		this.#closed = true;
+		this.onclose(this.#failure);
+	};
+
+	readonly #error = (err: Error) => {
+		if (!this.#failure) {
+			this.#failure = err;
+		}
+		this.#socket.destroy();
+		this.#close();
+	};
+
 	#listen() {
 		this.#socket.on("data", this.#data);
 		this.#socket.on("drain", this.#drain);
@@ -329,29 +323,35 @@ export class Socket {
 		this.#socket.off("close", this.#close);
 	}
 
-	// The four listeners are fields, so that #unlisten() removes the functions that #listen() added
-	readonly #data = (buffer: Buffer) => {
-		this.ondata(buffer);
-	};
-
-	readonly #drain = () => {
-		this.ondrain();
-	};
-
-	readonly #error = (err: Error) => {
-		if (!this.#failure) {
-			this.#failure = err;
-		}
-		this.#socket.destroy();
-		this.#close();
-	};
-
-	readonly #close = () => {
-		if (this.#closed) {
-			return;
-		}
-
-		this.#closed = true;
-		this.onclose(this.#failure);
-	};
+	/**
+	 * Puts TLS on the socket.
+	 * @param options - the TLS options, which override the host and the server name
+	 * @returns this socket, once the TLS handshake is done
+	 */
+	upgrade(options: tls.ConnectionOptions = {}) {
+		return new Promise<Socket>((resolve, reject) => {
+			this.#unlisten();
+			const host = this.#host,
+				secure = tls.connect({
+					socket: this.#socket,
+					// The name to check the certificate against when `servername` is left out, as for an IP
+					host: host ?? undefined,
+					servername: net.isIP(host || "") ? undefined : (host ?? undefined),
+					...options,
+				});
+			const ready = () => {
+				secure.off("error", fail);
+				this.#socket = secure;
+				this.#upgraded = true;
+				this.#listen();
+				resolve(this);
+			};
+			const fail = (err: Error) => {
+				secure.off("secureConnect", ready);
+				reject(err);
+			};
+			secure.once("secureConnect", ready);
+			secure.once("error", fail);
+		});
+	}
 }
