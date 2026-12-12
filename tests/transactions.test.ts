@@ -10,6 +10,7 @@ import {
 	idle_timeout,
 	server_major,
 	terminate,
+	until,
 	until_sleeping,
 	proxy_to_server,
 } from "./setup.ts";
@@ -788,6 +789,9 @@ test("A begin used again runs alone again, whether tagged, unsafe, prepared or n
 		}
 	}
 	const [{ n }] = await sql`select count(*)::int as n from test`;
+	// The rollback of the last begin may still be in flight on the other connection, and the pool,
+	// when disposed, throws if a connection is not idle
+	await until(() => sql.stats.connections === sql.stats.idle);
 	expect([results, n]).toEqual([
 		Array.from({ length: 8 }, () => ["UNSAFE_TRANSACTION", "INSERT"]),
 		8,
