@@ -10,3 +10,5 @@ On 2026-12-12 the user asked that the methods of the classes be topologically so
 The script that checked and wrote the orders read the references as `this.x` and `#x` with TypeScript's compiler API (`typescript5`), counted a reference inside a nested function as deferred, and compared each file with HEAD to prove that only members moved. It was not kept.
 
 The reviews of the first 14 commits (`~/.ai-code-reviews/*/bb8825f56079be5072c3fe209d3718e43a764060..78aefdd2601ea804a884639bb82b7a81e90a6f76`) list about 90 older problems that nobody has checked or acted on. Among them, in src/subscribe.ts: the override of `sql.end` drops the `{ timeout: 0 }` that end() passes; a subscribe() while a restart fails calls `onsubscribe` with no stream up, and again once a restart succeeds; and the restart's backoff timer is not cleared by `sql.end`.
+
+The top-level declarations of each module are sorted too: see Order of the top-level declarations.md.
