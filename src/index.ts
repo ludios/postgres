@@ -1255,15 +1255,6 @@ function read_option(
 	return rule.read ? rule.read(value, source) : value;
 }
 
-/**
- * Reads the options of a pool from the url, the options object and the environment variables.
- *
- * @param a - the url; or the options object, if there is no url; or options that this function
- *            returned before, which it returns as they are
- * @param b - the options object, if `a` is the url
- * @returns the options of the pool
- * @throws if an option has a value that it may not have
- */
 /** The timer functions that a pool uses: the globals, unless the options gave others (tests do) */
 export type Timers = ReturnType<typeof default_timers>;
 /** A timer of Timers' setTimeout() */
@@ -1298,6 +1289,15 @@ export type Options = postgres.ParsedOptions<Record<string, any>> & {
 	resolve: Types["resolve"];
 };
 
+/**
+ * Reads the options of a pool from the url, the options object and the environment variables.
+ *
+ * @param a - the url; or the options object, if there is no url; or options that this function
+ *            returned before, which it returns as they are
+ * @param b - the options object, if `a` is the url
+ * @returns the options of the pool
+ * @throws if an option has a value that it may not have
+ */
 function parse_options(a?: string | Record<string, any>, b?: Record<string, any>): Options {
 	if (a && typeof a === "object" && a.shared) {
 		return a as Options;

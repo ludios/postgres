@@ -648,6 +648,9 @@ function finish_disconnected_transaction(error?: Error) {
 	);
 }
 
+/** What with_disconnected_transaction() gives its function: the pool, the transaction that lost its connection, and a way to end it */
+type Disconnected = { sql: Sql; disconnected: TransactionSql; finish: (error?: Error) => void };
+
 /**
  * Begins a transaction on a new pool, and terminates the transaction's backend while its callback
  * waits; then runs `fn`.
@@ -656,9 +659,6 @@ function finish_disconnected_transaction(error?: Error) {
  *   the error given to `finish`
  * @returns what `fn` returns, awaited
  */
-/** What with_disconnected_transaction() gives its function: the pool, the transaction that lost its connection, and a way to end it */
-type Disconnected = { sql: Sql; disconnected: TransactionSql; finish: (error?: Error) => void };
-
 async function with_disconnected_transaction<T>(
 	fn: (x: Disconnected) => T | Promise<T>,
 ): Promise<T> {
