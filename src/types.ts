@@ -23,6 +23,22 @@ export type Serializer = (x: any) => unknown;
 /** Runs a query text and gives its rows, for load() */
 type Run = (text: string) => Promise<Record<string, any>[]>;
 
+/**
+ * @param x - a Date, or the milliseconds since 1970
+ * @returns `x` as a timestamptz; a time that a Date can't hold (an invalid Date, NaN, or a number
+ *          beyond 8.64e15) as written, which the server refuses with its own error
+ */
+function serialize_date(x: Date | number) {
+	if (x === Infinity) {
+		return "infinity";
+	}
+	if (x === -Infinity) {
+		return "-infinity";
+	}
+	const date = x instanceof Date ? x : new Date(x);
+	return Number.isNaN(date.getTime()) ? String(x) : date.toISOString();
+}
+
 const number = (x: string) => +x,
 	bool = (x: string) => x === "t",
 	json = (x: string) => JSON.parse(x),
@@ -113,20 +129,6 @@ const arrays: Record<number, number> = {
 	5069: 271,
 };
 
-export const types = {
-	string: { to: 25, serialize: string },
-	number: { to: 0, from: [21, 23, 26, 700, 701], serialize: string, parse: number },
-	json: { to: 114, from: [114, 3802], serialize: (x: unknown) => JSON.stringify(x), parse: json },
-	boolean: { to: 16, from: [16], serialize: (x: unknown) => (x === true ? "t" : "f"), parse: bool },
-	date: { to: 1184, from: [1082, 1114, 1184], serialize: serialize_date },
-	bytea: {
-		to: 17,
-		from: [17],
-		serialize: (x: Uint8Array) => "\\x" + Buffer.from(x).toString("hex"),
-		parse: parse_bytea,
-	},
-} satisfies Record<string, PostgresType>;
-
 /**
  * @param x - a bytea in the text format: hex (`\x`, then two hex digits for each byte), which the
  *            server sends by default, or escape (with `bytea_output = 'escape'`), where a byte is
@@ -143,6 +145,106 @@ function parse_bytea(x: string) {
 		),
 		"latin1",
 	);
+}
+
+export const types = {
+	string: { to: 25, serialize: string },
+	number: { to: 0, from: [21, 23, 26, 700, 701], serialize: string, parse: number },
+	json: { to: 114, from: [114, 3802], serialize: (x: unknown) => JSON.stringify(x), parse: json },
+	boolean: { to: 16, from: [16], serialize: (x: unknown) => (x === true ? "t" : "f"), parse: bool },
+	date: { to: 1184, from: [1082, 1114, 1184], serialize: serialize_date },
+	bytea: {
+		to: 17,
+		from: [17],
+		serialize: (x: Uint8Array) => "\\x" + Buffer.from(x).toString("hex"),
+		parse: parse_bytea,
+	},
+} satisfies Record<string, PostgresType>;
+
+const timestamp =
+	/^(\d{4,})-(\d\d)-(\d\d)(?: (\d\d):(\d\d):(\d\d)(?:\.(\d+))?)?(?:([+-])(\d\d)(?::(\d\d))?(?::(\d\d))?)?( BC)?$/;
+
+function parts(x: string) {
+	const m = x.match(timestamp);
+	if (!m) {
+		return null;
+	}
+
+	const year = m[12] ? 1 - +m[1] : +m[1],
+		ms = m[7] ? +(m[7] + "00").slice(0, 3) : 0,
+		offset = m[8]
+			? (m[8] === "-" ? -1 : 1) * ((+m[9] * 60 + +(m[10] || 0)) * 60 + +(m[11] || 0)) * 1000
+			: 0;
+
+	return {
+		year,
+		month: +m[2] - 1,
+		day: +m[3],
+		hour: +(m[4] || 0),
+		minute: +(m[5] || 0),
+		second: +(m[6] || 0),
+		ms,
+		offset,
+	};
+}
+
+/** What parts() gives for a timestamp's text */
+type Parts = NonNullable<ReturnType<typeof parts>>;
+
+function infinite(x: string) {
+	return x === "infinity" ? Infinity : x === "-infinity" ? -Infinity : null;
+}
+
+function utc(x: Parts) {
+	const date = new Date(Date.UTC(2000, x.month, x.day, x.hour, x.minute, x.second, x.ms));
+	date.setUTCFullYear(x.year);
+	return date;
+}
+
+function plain(x: string) {
+	const n = x.length;
+	return (
+		x.charCodeAt(0) !== 48 &&
+		x.charCodeAt(n - 1) !== 67 &&
+		!(x.charCodeAt(n - 3) === 58 && x.charCodeAt(n - 6) === 58) &&
+		x.charCodeAt(0) !== 45 &&
+		x.charCodeAt(0) !== 105
+	);
+}
+
+function parse_timestamptz(x: string) {
+	if (plain(x)) {
+		return new Date(x);
+	}
+
+	const p = infinite(x) || parts(x);
+	if (!p) {
+		return new Date(x);
+	}
+
+	if (typeof p === "number") {
+		return p;
+	}
+
+	const date = utc(p);
+	date.setTime(date.getTime() - p.offset);
+	return date;
+}
+
+function parse_date(x: string) {
+	const p = infinite(x) || parts(x);
+	return !p ? new Date(x) : typeof p === "number" ? p : utc(p);
+}
+
+function parse_timestamp(x: string) {
+	const p = infinite(x) || parts(x);
+	if (!p || typeof p === "number") {
+		return p || new Date(x);
+	}
+
+	const date = new Date(2000, p.month, p.day, p.hour, p.minute, p.second, p.ms);
+	date.setFullYear(p.year);
+	return date;
 }
 
 const dates = { 1082: parse_date, 1114: parse_timestamp, 1184: parse_timestamptz };
@@ -344,6 +446,118 @@ const shaped_types = {
 		serialize: shaped((x) => x instanceof Uint8Array, types.bytea.serialize),
 	},
 };
+
+const identity: Parser = (x) => x;
+identity.identity = true;
+
+export class Parameter {
+	declare value: any;
+	/** The type's OID, or its name until the name is resolved. */
+	declare type: number | string;
+
+	constructor(value: any, type: number | string) {
+		this.value = value;
+		this.type = type;
+	}
+}
+
+/**
+ * @param x - a parameter's value
+ * @returns the oid of the type that `x` is sent as, or 0 to leave the type to the server; for a
+ *   Parameter, its type's oid, or 0 for a type given by name (which only resolve() knows)
+ */
+export function infer(x: unknown): number {
+	return x instanceof Parameter
+		? typeof x.type === "number"
+			? x.type
+			: 0
+		: x instanceof Date
+			? 1184
+			: x instanceof Uint8Array
+				? 17
+				: x === true || x === false
+					? 16
+					: typeof x === "bigint"
+						? 20
+						: Array.isArray(x)
+							? arrays[infer(x[0])] || 0
+							: 0;
+}
+
+export function parse_array(x: string, parse: Parser | null, delimiter = ",") {
+	let i = x[0] === "[" ? x.indexOf("=") + 1 : 0;
+	return level();
+
+	function level(): unknown[] {
+		const xs: unknown[] = [];
+		i++;
+		while (i < x.length && x[i] !== "}") {
+			if (x[i] === "{") {
+				xs.push(level());
+			} else if (x[i] === '"') {
+				let s = "";
+				for (i++; x[i] !== '"'; i++) {
+					s += x[i] === "\\" ? x[++i] : x[i];
+				}
+				i++;
+				xs.push(parse ? parse(s) : s);
+			} else {
+				const start = i;
+				while (x[i] !== delimiter && x[i] !== "}") {
+					i++;
+				}
+				const s = x.slice(start, i);
+				xs.push(s === "NULL" ? null : parse ? parse(s) : s);
+			}
+			if (x[i] === delimiter) {
+				i++;
+			}
+		}
+		i++;
+		return xs;
+	}
+}
+
+/**
+ * Serializes array `xs` as a PostgreSQL array literal.
+ * @param serialize serializes one element; a result that is not a string is converted as
+ *   `"" + result` converts it (valueOf() before toString())
+ * @param delimiter the element type's `typdelim`
+ * @param undefined_value what stands in for an undefined element; if it is undefined too, an
+ *   undefined element throws UNDEFINED_VALUE
+ */
+export function serialize_array(
+	xs: unknown[],
+	serialize: Serializer = string,
+	delimiter = ",",
+	undefined_value?: unknown,
+): string {
+	return (
+		"{" +
+		xs
+			.map((element) => {
+				const typed = element instanceof Parameter;
+				let x = typed ? element.value : element;
+				if (x === undefined) {
+					x = undefined_value;
+				}
+				if (x === undefined) {
+					throw Errors.generic("UNDEFINED_VALUE", "Undefined values are not allowed");
+				}
+				if (Array.isArray(x) && !typed) {
+					return serialize_array(x, serialize, delimiter, undefined_value);
+				}
+				if (x === null) {
+					return "NULL";
+				}
+				// oxlint-disable-next-line typescript/no-base-to-string -- see the docstring: the serializer returns unknown
+				const text = "" + serialize(x);
+				return '"' + text.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+			})
+			.join(delimiter) +
+		"}"
+	);
+}
 
 /**
  * A pool's types: the parser and the serializer of each type's OID, among them the application's
@@ -577,218 +791,4 @@ export function text_decoder(oid: number, parse: Parser | undefined) {
 		return utc_time;
 	}
 	return null;
-}
-
-const identity: Parser = (x) => x;
-identity.identity = true;
-
-export class Parameter {
-	declare value: any;
-	/** The type's OID, or its name until the name is resolved. */
-	declare type: number | string;
-
-	constructor(value: any, type: number | string) {
-		this.value = value;
-		this.type = type;
-	}
-}
-
-/**
- * @param x - a parameter's value
- * @returns the oid of the type that `x` is sent as, or 0 to leave the type to the server; for a
- *   Parameter, its type's oid, or 0 for a type given by name (which only resolve() knows)
- */
-export function infer(x: unknown): number {
-	return x instanceof Parameter
-		? typeof x.type === "number"
-			? x.type
-			: 0
-		: x instanceof Date
-			? 1184
-			: x instanceof Uint8Array
-				? 17
-				: x === true || x === false
-					? 16
-					: typeof x === "bigint"
-						? 20
-						: Array.isArray(x)
-							? arrays[infer(x[0])] || 0
-							: 0;
-}
-
-export function parse_array(x: string, parse: Parser | null, delimiter = ",") {
-	let i = x[0] === "[" ? x.indexOf("=") + 1 : 0;
-	return level();
-
-	function level(): unknown[] {
-		const xs: unknown[] = [];
-		i++;
-		while (i < x.length && x[i] !== "}") {
-			if (x[i] === "{") {
-				xs.push(level());
-			} else if (x[i] === '"') {
-				let s = "";
-				for (i++; x[i] !== '"'; i++) {
-					s += x[i] === "\\" ? x[++i] : x[i];
-				}
-				i++;
-				xs.push(parse ? parse(s) : s);
-			} else {
-				const start = i;
-				while (x[i] !== delimiter && x[i] !== "}") {
-					i++;
-				}
-				const s = x.slice(start, i);
-				xs.push(s === "NULL" ? null : parse ? parse(s) : s);
-			}
-			if (x[i] === delimiter) {
-				i++;
-			}
-		}
-		i++;
-		return xs;
-	}
-}
-
-/**
- * Serializes array `xs` as a PostgreSQL array literal.
- * @param serialize serializes one element; a result that is not a string is converted as
- *   `"" + result` converts it (valueOf() before toString())
- * @param delimiter the element type's `typdelim`
- * @param undefined_value what stands in for an undefined element; if it is undefined too, an
- *   undefined element throws UNDEFINED_VALUE
- */
-export function serialize_array(
-	xs: unknown[],
-	serialize: Serializer = string,
-	delimiter = ",",
-	undefined_value?: unknown,
-): string {
-	return (
-		"{" +
-		xs
-			.map((element) => {
-				const typed = element instanceof Parameter;
-				let x = typed ? element.value : element;
-				if (x === undefined) {
-					x = undefined_value;
-				}
-				if (x === undefined) {
-					throw Errors.generic("UNDEFINED_VALUE", "Undefined values are not allowed");
-				}
-				if (Array.isArray(x) && !typed) {
-					return serialize_array(x, serialize, delimiter, undefined_value);
-				}
-				if (x === null) {
-					return "NULL";
-				}
-				// oxlint-disable-next-line typescript/no-base-to-string -- see the docstring: the serializer returns unknown
-				const text = "" + serialize(x);
-				return '"' + text.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
-			})
-			.join(delimiter) +
-		"}"
-	);
-}
-
-/**
- * @param x - a Date, or the milliseconds since 1970
- * @returns `x` as a timestamptz; a time that a Date can't hold (an invalid Date, NaN, or a number
- *          beyond 8.64e15) as written, which the server refuses with its own error
- */
-function serialize_date(x: Date | number) {
-	if (x === Infinity) {
-		return "infinity";
-	}
-	if (x === -Infinity) {
-		return "-infinity";
-	}
-	const date = x instanceof Date ? x : new Date(x);
-	return Number.isNaN(date.getTime()) ? String(x) : date.toISOString();
-}
-
-const timestamp =
-	/^(\d{4,})-(\d\d)-(\d\d)(?: (\d\d):(\d\d):(\d\d)(?:\.(\d+))?)?(?:([+-])(\d\d)(?::(\d\d))?(?::(\d\d))?)?( BC)?$/;
-
-function parts(x: string) {
-	const m = x.match(timestamp);
-	if (!m) {
-		return null;
-	}
-
-	const year = m[12] ? 1 - +m[1] : +m[1],
-		ms = m[7] ? +(m[7] + "00").slice(0, 3) : 0,
-		offset = m[8]
-			? (m[8] === "-" ? -1 : 1) * ((+m[9] * 60 + +(m[10] || 0)) * 60 + +(m[11] || 0)) * 1000
-			: 0;
-
-	return {
-		year,
-		month: +m[2] - 1,
-		day: +m[3],
-		hour: +(m[4] || 0),
-		minute: +(m[5] || 0),
-		second: +(m[6] || 0),
-		ms,
-		offset,
-	};
-}
-
-/** What parts() gives for a timestamp's text */
-type Parts = NonNullable<ReturnType<typeof parts>>;
-
-function infinite(x: string) {
-	return x === "infinity" ? Infinity : x === "-infinity" ? -Infinity : null;
-}
-
-function utc(x: Parts) {
-	const date = new Date(Date.UTC(2000, x.month, x.day, x.hour, x.minute, x.second, x.ms));
-	date.setUTCFullYear(x.year);
-	return date;
-}
-
-function plain(x: string) {
-	const n = x.length;
-	return (
-		x.charCodeAt(0) !== 48 &&
-		x.charCodeAt(n - 1) !== 67 &&
-		!(x.charCodeAt(n - 3) === 58 && x.charCodeAt(n - 6) === 58) &&
-		x.charCodeAt(0) !== 45 &&
-		x.charCodeAt(0) !== 105
-	);
-}
-
-function parse_timestamptz(x: string) {
-	if (plain(x)) {
-		return new Date(x);
-	}
-
-	const p = infinite(x) || parts(x);
-	if (!p) {
-		return new Date(x);
-	}
-
-	if (typeof p === "number") {
-		return p;
-	}
-
-	const date = utc(p);
-	date.setTime(date.getTime() - p.offset);
-	return date;
-}
-
-function parse_date(x: string) {
-	const p = infinite(x) || parts(x);
-	return !p ? new Date(x) : typeof p === "number" ? p : utc(p);
-}
-
-function parse_timestamp(x: string) {
-	const p = infinite(x) || parts(x);
-	if (!p || typeof p === "number") {
-		return p || new Date(x);
-	}
-
-	const date = new Date(2000, p.month, p.day, p.hour, p.minute, p.second, p.ms);
-	date.setFullYear(p.year);
-	return date;
 }
