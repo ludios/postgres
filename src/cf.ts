@@ -8,60 +8,6 @@ import { secured, direct } from "./socket.ts";
 import type { RawSocket } from "./socket.ts";
 import type { Options } from "./index.ts";
 
-export default function Postgres(
-	a?: string | Record<string, unknown>,
-	b?: Record<string, unknown>,
-) {
-	return typeof a === "string" || !a ? postgres(a, { socket, ...b }) : postgres({ socket, ...a });
-}
-
-Object.assign(Postgres, postgres);
-throw_on_casing_transforms(Postgres);
-
-export { PostgresError };
-
-export async function socket(options: Options, host: string, port: number): Promise<RawSocket> {
-	if (direct(options)) {
-		throw Errors.generic(
-			"SSL_NEGOTIATION_NOT_SUPPORTED",
-			"sslnegotiation: direct needs ALPN, which Cloudflare Workers sockets do not offer",
-		);
-	}
-
-	const tls = secured(options);
-	let raw = connect(
-		{ hostname: host, port },
-		{ secureTransport: tls ? "starttls" : "off", allowHalfOpen: false },
-	);
-	await raw.opened;
-
-	let secure = false;
-	if (tls) {
-		const writer = raw.writable.getWriter(),
-			reader = raw.readable.getReader();
-		await writer.write(ssl_request);
-		const { value, done } = await reader.read();
-		writer.releaseLock();
-		reader.releaseLock();
-
-		if (done) {
-			throw Errors.connection("CONNECTION_CLOSED", options, host, port);
-		}
-
-		if (value[0] === 83) {
-			raw = raw.startTls();
-			await raw.opened;
-			secure = true;
-		} else if (options.ssl !== "prefer" && options.ssl !== "allow") {
-			raw.close().catch(() => {});
-			throw Errors.generic("SSL_NOT_SUPPORTED", "The server does not support SSL connections");
-		}
-	}
-
-	// A Stream has what the Socket class (socket.ts) reads of a net.Socket
-	return new Stream(raw, secure, host, port) as unknown as RawSocket;
-}
-
 const ssl_request = Buffer.from([0, 0, 0, 8, 4, 210, 22, 47]),
 	chunk = 16384;
 
@@ -233,3 +179,57 @@ class Stream extends EventEmitter {
 		this.#finish();
 	}
 }
+
+export async function socket(options: Options, host: string, port: number): Promise<RawSocket> {
+	if (direct(options)) {
+		throw Errors.generic(
+			"SSL_NEGOTIATION_NOT_SUPPORTED",
+			"sslnegotiation: direct needs ALPN, which Cloudflare Workers sockets do not offer",
+		);
+	}
+
+	const tls = secured(options);
+	let raw = connect(
+		{ hostname: host, port },
+		{ secureTransport: tls ? "starttls" : "off", allowHalfOpen: false },
+	);
+	await raw.opened;
+
+	let secure = false;
+	if (tls) {
+		const writer = raw.writable.getWriter(),
+			reader = raw.readable.getReader();
+		await writer.write(ssl_request);
+		const { value, done } = await reader.read();
+		writer.releaseLock();
+		reader.releaseLock();
+
+		if (done) {
+			throw Errors.connection("CONNECTION_CLOSED", options, host, port);
+		}
+
+		if (value[0] === 83) {
+			raw = raw.startTls();
+			await raw.opened;
+			secure = true;
+		} else if (options.ssl !== "prefer" && options.ssl !== "allow") {
+			raw.close().catch(() => {});
+			throw Errors.generic("SSL_NOT_SUPPORTED", "The server does not support SSL connections");
+		}
+	}
+
+	// A Stream has what the Socket class (socket.ts) reads of a net.Socket
+	return new Stream(raw, secure, host, port) as unknown as RawSocket;
+}
+
+export default function Postgres(
+	a?: string | Record<string, unknown>,
+	b?: Record<string, unknown>,
+) {
+	return typeof a === "string" || !a ? postgres(a, { socket, ...b }) : postgres({ socket, ...a });
+}
+
+Object.assign(Postgres, postgres);
+throw_on_casing_transforms(Postgres);
+
+export { PostgresError };
