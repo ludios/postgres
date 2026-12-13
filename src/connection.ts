@@ -321,6 +321,501 @@ type Description = { params: number[]; columns: Column[] | null };
 /** The `transform.value.from` of the options, or null for a raw() query */
 type From = Options["transform"]["value"]["from"] | null;
 
+/** @returns a new error for a transaction left open on a pooled connection (UNSAFE_TRANSACTION) */
+function unsafe_transaction() {
+	return Errors.generic("UNSAFE_TRANSACTION", "Only use sql.begin, sql.reserve or max: 1");
+}
+
+/** @returns whether `x` is a query made with .cursor() */
+function is_cursor(x: Exchange): x is CursorExchange {
+	return x.kind === "query" && x.cursor !== null;
+}
+
+/** @returns whether `x` is a cursor of the unnamed portal, whose Execute a Flush follows, not a Sync */
+function unnamed_cursor(x: Exchange): x is CursorExchange {
+	return is_cursor(x) && x.cursor.portal === "";
+}
+
+/** @returns the exchange of the cursor (with a named portal) that `x` is, steps, or closes; else null */
+function cursor_of(x: UserExchange | LocalExchange) {
+	if (x.kind === "step" || x.kind === "local") {
+		return x.origin;
+	}
+	return is_cursor(x) && x.cursor.portal ? x : null;
+}
+
+/**
+ * Calls the final callback of the COPY FROM stream of `item`, if one waits, once the server has
+ * answered the COPY with its command tag, `command` and `count`, which the stream gets too.
+ */
+function finalize_copy(item: CopyExchange, command: string, count: number | null) {
+	if (item.final) {
+		if (item.stream) {
+			Object.assign(item.stream, { count, command });
+		}
+		item.final();
+		item.final = null;
+	}
+}
+
+/**
+ * @param serial - whether the socket is to carry nothing behind a query that waited for its
+ *   description until that query is done (see `serial` in socket.ts)
+ * @returns whether nothing may be written behind exchange `x` yet. A COPY holds
+ * the connection until its ReadyForQuery, so that no query waits behind a slow
+ * reader of its stream, and so that cancelling it can't hit another query.
+ */
+function holds(x: Exchange, serial: boolean) {
+	return (
+		(x.kind === "query" &&
+			(x.describing || (unnamed_cursor(x) && !x.synced) || (serial && x.described && !x.done))) ||
+		(x.error !== null && !x.done) ||
+		(x.streaming && !x.done) ||
+		(x.alone && !x.done)
+	);
+}
+
+function exclusive(x: Exchange) {
+	return unnamed_cursor(x) || x.streaming || x.alone;
+}
+
+/** @returns whether `x` is an exchange of a user's query, which the connection's own work is not */
+function user(x: Exchange): x is UserExchange | LocalExchange {
+	return x.kind !== "describe" && x.kind !== "internal";
+}
+
+/**
+ * @returns the callback of the cursor of `query`, read when a batch of rows is ready, because the
+ *   async iterator of .cursor() gives the query a new callback for each batch
+ */
+function cursor_callback(query: Query) {
+	const { cursor_fn } = query;
+	if (cursor_fn === null) {
+		throw new Error("Bug: the query of a cursor has no callback");
+	}
+	return cursor_fn;
+}
+
+function cost(x: QueryExchange | SimpleExchange) {
+	const { query } = x;
+	if (query.cost && !is_cursor(x) && !x.streaming) {
+		x.cost = query.cost.est === undefined ? unknown : query.cost.est;
+	}
+}
+
+/**
+ * @param entry - the connection's entry for the name of `statement`
+ * @param statement - the pool's statement, whose `version` counts the shapes it has had
+ * @returns whether a query can bind `entry` as it is: the server has parsed it ("ready", and not
+ *   "stale"), and has described it with the shape that the statement has now
+ */
+function usable(
+	entry: Entry,
+	statement: Statement,
+): entry is Entry & { oids: number[]; columns: Column[] } {
+	return (
+		entry.oids !== null &&
+		entry.columns !== null &&
+		entry.state === "ready" &&
+		entry.version === statement.version
+	);
+}
+
+/**
+ * @param x - a query exchange that has been written
+ * @returns the name of the prepared statement that `x` uses on the server: its entry's, or ""
+ *   for the unnamed statement. `x.statement.name` is not it: that is the name that the pool gives
+ *   to the next named Parse, which #recover() on any connection may change, and which an exchange
+ *   that runs the unnamed statement doesn't use.
+ */
+function name_of(x: QueryExchange) {
+	return x.entry ? x.entry.name : "";
+}
+
+/**
+ * @param x - a query exchange that was written
+ * @returns whether `x` prepares the statement of its entry, and a ParseComplete hasn't come for
+ *   it: the server may not have the statement that `x` parsed
+ */
+function unparsed(x: QueryExchange): x is QueryExchange & { entry: Entry } {
+	return x.prepares && x.entry !== null && x.entry.state === "parsing";
+}
+
+/**
+ * @param x - a query exchange that the server has finished answering
+ * @returns whether the error of `x` is taken to mean that the server doesn't have the statement of
+ *   the entry that `x` used: a 26000 that came before BindComplete and doesn't have a context (the
+ *   `where` field). The server's own error for a missing statement is such a one; a 26000 that a
+ *   function of a procedural language raises has a context. This is a guess, which is wrong for a
+ *   26000 without a context that a function written in C raises while the server plans the
+ *   statement, or that a `transform.column.from` throws.
+ */
+function missed(x: QueryExchange): x is QueryExchange & { entry: Entry; error: Failure } {
+	return (
+		x.entry !== null && !x.bound && x.error !== null && x.error.code === "26000" && !x.error.where
+	);
+}
+
+/**
+ * @param built - a query's text and parameters, as built for the wire
+ * @returns true if the type of some parameter is left for the server to infer (its oid is 0)
+ */
+function inferred(built: Built) {
+	for (let i = 0; i < built.oids.length; i++) {
+		if (!built.oids[i]) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/**
+ * @param entry   - a cached prepared statement
+ * @param params  - the types of the parameters, as the server just described the statement again
+ * @param columns - the columns of the rows, as the server just described the statement again
+ * @returns true if `entry` was described too, with the same parameter types and column types
+ */
+function same(entry: Entry, params: number[], columns: Column[]) {
+	const a = entry.oids || [],
+		b = entry.columns;
+
+	return (
+		!!b &&
+		a.length === params.length &&
+		params.every((x, i) => x === a[i]) &&
+		b.length === columns.length &&
+		columns.every((x, i) => x.type === b[i].type)
+	);
+}
+
+function outlived() {
+	return Errors.generic("UNSAFE_TRANSACTION", "The cursor outlived its transaction");
+}
+
+function finish(x: UserExchange | LocalExchange) {
+	const { query } = x;
+
+	if (x.kind === "simple") {
+		if (x.result.command !== null) {
+			x.results.push(x.result);
+		}
+		const results = x.results;
+		query.resolve(results.length > 1 ? results : results[0] || x.result);
+		return;
+	}
+
+	query.resolve(x.result);
+}
+
+/**
+ * @param x - an exchange whose statement the server has completed
+ * @param columns - for a simple exchange, whose text may have several statements: the columns of
+ *   the completed statement's result
+ * @returns what `.statement` gives for the result, and for the exchange's query
+ */
+function statement_of(x: UserExchange, columns: Column[]): Described {
+	if (x.kind === "simple") {
+		return { name: "", string: x.text, types: [], columns };
+	}
+	// A step's own exchange learns nothing of the statement: the cursor's did
+	const origin = x.kind === "step" ? x.origin : x,
+		{ statement, params, entry } = origin;
+	return {
+		name: name_of(origin),
+		string: statement.text,
+		types: params || (entry && entry.oids) || [],
+		columns: x.columns || [],
+	};
+}
+
+/** @returns the text of the statement of exchange `x`; "" for an exchange that has none */
+function text_of(x: Exchange): string {
+	switch (x.kind) {
+		case "query":
+			return x.statement.text;
+		case "simple":
+		case "describe":
+			return x.text;
+		case "step":
+			return x.origin.statement.text;
+		case "internal":
+			return "rollback";
+		default:
+			return x.origin ? x.origin.statement.text : "";
+	}
+}
+
+function key(name: string) {
+	// oxlint-disable-next-line no-unnecessary-type-conversion -- a transform.column.from of the user's may give a non-string, which a property key makes a string of
+	const x = JSON.stringify(String(name));
+	return name === "__proto__" ? "[" + x + "]" : x;
+}
+
+export function own(row: object, name: string, value: unknown) {
+	Object.defineProperty(row, name, { value, writable: true, enumerable: true, configurable: true });
+}
+
+/**
+ * @param lease - the lease that the exchange is sent through, or null for the pool's own work
+ * @param query - the query, or null for the connection's own work
+ * @returns what every exchange starts with
+ */
+function base(lease: Lease | null, query: Query | null): Base {
+	return {
+		lease,
+		result: new Result(),
+		synced: false,
+		done: false,
+		epoch: 0,
+		ends: false,
+		alone: query?.alone ?? false,
+		streaming: query?.streaming ?? false,
+		open: query?.streaming ?? false,
+		error: null,
+		own: null,
+		cost: undefined,
+		headed: null,
+		reported: null,
+	};
+}
+
+/** @returns what every exchange of `query`, sent through `lease`, starts with */
+function user_base(query: Query, lease: Lease | null): UserBase {
+	return {
+		...base(lease, query),
+		query,
+		trace: query.trace,
+		cancel: null,
+		stopped: false,
+		stopping: null,
+	};
+}
+
+/** @returns what every exchange that may turn out to be a COPY starts with */
+function copying(): Copying {
+	return { stream: null, copy: null, copied: false, wanted: false, final: null };
+}
+
+/** @returns a new exchange of the extended protocol, for `query`, of `statement`, sent through `lease` */
+function QueryExchange(query: Query, lease: Lease | null, statement: Statement): QueryExchange {
+	return {
+		...user_base(query, lease),
+		...copying(),
+		kind: "query",
+		statement,
+		cursor: query.cursor_fn ? { rows: query.cursor_rows, portal: "" } : null,
+		columns: null,
+		reader: null,
+		entry: null,
+		fresh: null,
+		previous: null,
+		prepares: false,
+		params: null,
+		formats: null,
+		describing: false,
+		described: false,
+		learn: false,
+		verify: false,
+		bound: false,
+		suspended: false,
+		awaiting: false,
+		last: null,
+		retried: false,
+		original: null,
+	};
+}
+
+/** @returns a new exchange of the simple protocol, for `query`, of `query_text`, sent through `lease` */
+function SimpleExchange(query: Query, lease: Lease | null, query_text: string): SimpleExchange {
+	return {
+		...user_base(query, lease),
+		...copying(),
+		kind: "simple",
+		text: query_text,
+		results: [],
+		columns: null,
+		reader: null,
+	};
+}
+
+/**
+ * @param origin - the cursor's exchange
+ * @param end - whether the step closes the cursor
+ * @param failure - what the cursor's callback threw, which the step fails its query with
+ * @returns a new step of the cursor
+ */
+function StepExchange(origin: CursorExchange, end: boolean, failure: Failure | null): StepExchange {
+	return {
+		...user_base(origin.query, origin.lease),
+		kind: "step",
+		origin,
+		end,
+		failure,
+		columns: origin.columns,
+		reader: null,
+		suspended: false,
+		last: null,
+	};
+}
+
+/**
+ * @param lease - the lease that the describe is sent through, or null for the pool's own
+ * @param statement_text - the statement's text
+ * @param oids - the types of the parameters that the caller knows; 0 for one to describe
+ * @param resolve - gets the statement's description
+ * @param reject - gets the error that the server answered with
+ * @returns a new Describe of the statement
+ */
+function DescribeExchange(
+	lease: Lease | null,
+	statement_text: string,
+	oids: number[],
+	resolve: (description: Description) => void,
+	reject: (error: unknown) => void,
+	onwrite: (() => void) | null,
+): DescribeExchange {
+	return {
+		...base(lease, null),
+		kind: "describe",
+		query: null,
+		text: statement_text,
+		oids,
+		params: null,
+		columns: null,
+		resolve,
+		reject,
+		onwrite,
+	};
+}
+
+/** @returns a new exchange of the connection's own: the rollback of an unsafe transaction */
+function InternalExchange(): InternalExchange {
+	return { ...base(null, null), kind: "internal", query: null };
+}
+
+/**
+ * @param error - the error that the query failed with before it was written, or null for a step that
+ *   only closes a cursor
+ * @param origin - for a step: the cursor's exchange
+ * @returns a new local exchange for `query`, sent through `lease`: see LocalExchange
+ */
+function LocalExchange(
+	query: Query,
+	lease: Lease | null,
+	error: Failure | null,
+	origin: CursorExchange | null,
+): LocalExchange {
+	return { ...user_base(query, lease), kind: "local", origin, own: error };
+}
+
+/**
+ * @param name - the name of the prepared statement on the connection
+ * @param oids - the types of the parameters, or null until the server has described them
+ * @returns the connection's cache entry for a prepared statement
+ */
+function Entry(name: string, oids: number[] | null): Entry {
+	return {
+		name,
+		oids,
+		columns: null,
+		// What #binary_columns() gives for `columns`, once they are known
+		binary: null,
+		serializers: null,
+		state: "parsing",
+		version: -1,
+	};
+}
+
+function Rows(columns: Column[]): Shape {
+	let state = states.get(columns);
+	if (state === undefined) {
+		state = {
+			columns,
+			seen: 0,
+			object: null,
+			array: null,
+			compilable: compiles && columns.length <= 512,
+		};
+		states.set(columns, state);
+	}
+	return state;
+}
+
+/**
+ * @param columns - the columns of a row; Rows() compiles at most 512
+ * @param array - whether the reader gives the row as an array of its values, else as an object
+ * @param from - the transform of each value, if any
+ * @returns a reader of a row of `columns`, which starts at the first column's length in a DataRow
+ *   and reads each value as #DataRow() reads it when no reader is compiled; a column named
+ *   `__proto__` becomes an own property of the row, as in #DataRow(). Throws where code may not be
+ *   made from text (a Content Security Policy), after which read() compiles nothing more.
+ */
+export function compile(columns: Column[], array: boolean, from: From) {
+	const locals: string[] = [],
+		body = ["let l = 0"],
+		at = "x, i, i + l";
+
+	columns.forEach((c, j) => {
+		if (c.decode) {
+			locals.push("d" + j + " = c[" + j + "].decode");
+		} else if (c.parser) {
+			locals.push("p" + j + " = c[" + j + "].parser");
+		}
+		const value = c.decode
+			? "d" + j + "(" + at + ")"
+			: c.parser
+				? "p" + j + "(text(" + at + "))"
+				: "text(" + at + ")";
+		body.push(
+			"l = (x[i] << 24) | (x[i + 1] << 16) | (x[i + 2] << 8) | x[i + 3]",
+			"i += 4",
+			"let v" + j + " = null",
+			"l !== -1 && (v" + j + " = " + value + ", i += l)",
+			from ? "v" + j + " = from(v" + j + ", c[" + j + "])" : "",
+		);
+	});
+
+	body.push(
+		array
+			? "return [" + columns.map((c, j) => "v" + j).join(",") + "]"
+			: "return {" + columns.map((c, j) => key(c.name) + ":v" + j).join(",") + "}",
+	);
+
+	// oxlint-disable-next-line typescript/no-implied-eval -- compiles the reader of one row shape from the code above
+	return new Function(
+		"c",
+		"text",
+		"from",
+		(locals.length ? "const " + locals.join(", ") + "\n" : "") +
+			"return function row(x, i) {\n" +
+			body.filter(Boolean).join("\n") +
+			"\n}",
+	)(columns, text, from);
+}
+
+function read(state: Shape, array: boolean, from: From) {
+	const kind = array ? "array" : "object";
+
+	if (state[kind] !== null) {
+		return state[kind];
+	}
+
+	if (!state.compilable || ++state.seen < after) {
+		return null;
+	}
+
+	try {
+		return (state[kind] = compile(state.columns, array, from));
+	} catch (error) {
+		compiles = state.compilable = false;
+		log.connection.info(
+			"cannot compile row readers; reading rows with the slower generic reader: {reason}",
+			{ reason: reason(error), error },
+		);
+		return null;
+	}
+}
+
 /**
  * A connection to the server, from the end of its startup: writes the exchanges that the pool
  * gives it, in order, and reads the server's answers to them
@@ -2641,499 +3136,4 @@ export class Connection {
 		}
 		this.#socket.destroy();
 	}
-}
-
-/** @returns a new error for a transaction left open on a pooled connection (UNSAFE_TRANSACTION) */
-function unsafe_transaction() {
-	return Errors.generic("UNSAFE_TRANSACTION", "Only use sql.begin, sql.reserve or max: 1");
-}
-
-/** @returns the exchange of the cursor (with a named portal) that `x` is, steps, or closes; else null */
-function cursor_of(x: UserExchange | LocalExchange) {
-	if (x.kind === "step" || x.kind === "local") {
-		return x.origin;
-	}
-	return is_cursor(x) && x.cursor.portal ? x : null;
-}
-
-/**
- * Calls the final callback of the COPY FROM stream of `item`, if one waits, once the server has
- * answered the COPY with its command tag, `command` and `count`, which the stream gets too.
- */
-function finalize_copy(item: CopyExchange, command: string, count: number | null) {
-	if (item.final) {
-		if (item.stream) {
-			Object.assign(item.stream, { count, command });
-		}
-		item.final();
-		item.final = null;
-	}
-}
-
-/**
- * @param serial - whether the socket is to carry nothing behind a query that waited for its
- *   description until that query is done (see `serial` in socket.ts)
- * @returns whether nothing may be written behind exchange `x` yet. A COPY holds
- * the connection until its ReadyForQuery, so that no query waits behind a slow
- * reader of its stream, and so that cancelling it can't hit another query.
- */
-function holds(x: Exchange, serial: boolean) {
-	return (
-		(x.kind === "query" &&
-			(x.describing || (unnamed_cursor(x) && !x.synced) || (serial && x.described && !x.done))) ||
-		(x.error !== null && !x.done) ||
-		(x.streaming && !x.done) ||
-		(x.alone && !x.done)
-	);
-}
-
-function exclusive(x: Exchange) {
-	return unnamed_cursor(x) || x.streaming || x.alone;
-}
-
-/** @returns whether `x` is an exchange of a user's query, which the connection's own work is not */
-function user(x: Exchange): x is UserExchange | LocalExchange {
-	return x.kind !== "describe" && x.kind !== "internal";
-}
-
-/**
- * @returns the callback of the cursor of `query`, read when a batch of rows is ready, because the
- *   async iterator of .cursor() gives the query a new callback for each batch
- */
-function cursor_callback(query: Query) {
-	const { cursor_fn } = query;
-	if (cursor_fn === null) {
-		throw new Error("Bug: the query of a cursor has no callback");
-	}
-	return cursor_fn;
-}
-
-/** @returns whether `x` is a query made with .cursor() */
-function is_cursor(x: Exchange): x is CursorExchange {
-	return x.kind === "query" && x.cursor !== null;
-}
-
-/** @returns whether `x` is a cursor of the unnamed portal, whose Execute a Flush follows, not a Sync */
-function unnamed_cursor(x: Exchange): x is CursorExchange {
-	return is_cursor(x) && x.cursor.portal === "";
-}
-
-function cost(x: QueryExchange | SimpleExchange) {
-	const { query } = x;
-	if (query.cost && !is_cursor(x) && !x.streaming) {
-		x.cost = query.cost.est === undefined ? unknown : query.cost.est;
-	}
-}
-
-/**
- * @param entry - the connection's entry for the name of `statement`
- * @param statement - the pool's statement, whose `version` counts the shapes it has had
- * @returns whether a query can bind `entry` as it is: the server has parsed it ("ready", and not
- *   "stale"), and has described it with the shape that the statement has now
- */
-function usable(
-	entry: Entry,
-	statement: Statement,
-): entry is Entry & { oids: number[]; columns: Column[] } {
-	return (
-		entry.oids !== null &&
-		entry.columns !== null &&
-		entry.state === "ready" &&
-		entry.version === statement.version
-	);
-}
-
-/**
- * @param x - a query exchange that has been written
- * @returns the name of the prepared statement that `x` uses on the server: its entry's, or ""
- *   for the unnamed statement. `x.statement.name` is not it: that is the name that the pool gives
- *   to the next named Parse, which #recover() on any connection may change, and which an exchange
- *   that runs the unnamed statement doesn't use.
- */
-function name_of(x: QueryExchange) {
-	return x.entry ? x.entry.name : "";
-}
-
-/**
- * @param x - a query exchange that was written
- * @returns whether `x` prepares the statement of its entry, and a ParseComplete hasn't come for
- *   it: the server may not have the statement that `x` parsed
- */
-function unparsed(x: QueryExchange): x is QueryExchange & { entry: Entry } {
-	return x.prepares && x.entry !== null && x.entry.state === "parsing";
-}
-
-/**
- * @param x - a query exchange that the server has finished answering
- * @returns whether the error of `x` is taken to mean that the server doesn't have the statement of
- *   the entry that `x` used: a 26000 that came before BindComplete and doesn't have a context (the
- *   `where` field). The server's own error for a missing statement is such a one; a 26000 that a
- *   function of a procedural language raises has a context. This is a guess, which is wrong for a
- *   26000 without a context that a function written in C raises while the server plans the
- *   statement, or that a `transform.column.from` throws.
- */
-function missed(x: QueryExchange): x is QueryExchange & { entry: Entry; error: Failure } {
-	return (
-		x.entry !== null && !x.bound && x.error !== null && x.error.code === "26000" && !x.error.where
-	);
-}
-
-/**
- * @param built - a query's text and parameters, as built for the wire
- * @returns true if the type of some parameter is left for the server to infer (its oid is 0)
- */
-function inferred(built: Built) {
-	for (let i = 0; i < built.oids.length; i++) {
-		if (!built.oids[i]) {
-			return true;
-		}
-	}
-	return false;
-}
-
-/**
- * @param entry   - a cached prepared statement
- * @param params  - the types of the parameters, as the server just described the statement again
- * @param columns - the columns of the rows, as the server just described the statement again
- * @returns true if `entry` was described too, with the same parameter types and column types
- */
-function same(entry: Entry, params: number[], columns: Column[]) {
-	const a = entry.oids || [],
-		b = entry.columns;
-
-	return (
-		!!b &&
-		a.length === params.length &&
-		params.every((x, i) => x === a[i]) &&
-		b.length === columns.length &&
-		columns.every((x, i) => x.type === b[i].type)
-	);
-}
-
-function outlived() {
-	return Errors.generic("UNSAFE_TRANSACTION", "The cursor outlived its transaction");
-}
-
-function finish(x: UserExchange | LocalExchange) {
-	const { query } = x;
-
-	if (x.kind === "simple") {
-		if (x.result.command !== null) {
-			x.results.push(x.result);
-		}
-		const results = x.results;
-		query.resolve(results.length > 1 ? results : results[0] || x.result);
-		return;
-	}
-
-	query.resolve(x.result);
-}
-
-/**
- * @param x - an exchange whose statement the server has completed
- * @param columns - for a simple exchange, whose text may have several statements: the columns of
- *   the completed statement's result
- * @returns what `.statement` gives for the result, and for the exchange's query
- */
-function statement_of(x: UserExchange, columns: Column[]): Described {
-	if (x.kind === "simple") {
-		return { name: "", string: x.text, types: [], columns };
-	}
-	// A step's own exchange learns nothing of the statement: the cursor's did
-	const origin = x.kind === "step" ? x.origin : x,
-		{ statement, params, entry } = origin;
-	return {
-		name: name_of(origin),
-		string: statement.text,
-		types: params || (entry && entry.oids) || [],
-		columns: x.columns || [],
-	};
-}
-
-/** @returns the text of the statement of exchange `x`; "" for an exchange that has none */
-function text_of(x: Exchange): string {
-	switch (x.kind) {
-		case "query":
-			return x.statement.text;
-		case "simple":
-		case "describe":
-			return x.text;
-		case "step":
-			return x.origin.statement.text;
-		case "internal":
-			return "rollback";
-		default:
-			return x.origin ? x.origin.statement.text : "";
-	}
-}
-
-function key(name: string) {
-	// oxlint-disable-next-line no-unnecessary-type-conversion -- a transform.column.from of the user's may give a non-string, which a property key makes a string of
-	const x = JSON.stringify(String(name));
-	return name === "__proto__" ? "[" + x + "]" : x;
-}
-
-export function own(row: object, name: string, value: unknown) {
-	Object.defineProperty(row, name, { value, writable: true, enumerable: true, configurable: true });
-}
-
-/**
- * @param lease - the lease that the exchange is sent through, or null for the pool's own work
- * @param query - the query, or null for the connection's own work
- * @returns what every exchange starts with
- */
-function base(lease: Lease | null, query: Query | null): Base {
-	return {
-		lease,
-		result: new Result(),
-		synced: false,
-		done: false,
-		epoch: 0,
-		ends: false,
-		alone: query?.alone ?? false,
-		streaming: query?.streaming ?? false,
-		open: query?.streaming ?? false,
-		error: null,
-		own: null,
-		cost: undefined,
-		headed: null,
-		reported: null,
-	};
-}
-
-/** @returns what every exchange of `query`, sent through `lease`, starts with */
-function user_base(query: Query, lease: Lease | null): UserBase {
-	return {
-		...base(lease, query),
-		query,
-		trace: query.trace,
-		cancel: null,
-		stopped: false,
-		stopping: null,
-	};
-}
-
-/** @returns what every exchange that may turn out to be a COPY starts with */
-function copying(): Copying {
-	return { stream: null, copy: null, copied: false, wanted: false, final: null };
-}
-
-/** @returns a new exchange of the extended protocol, for `query`, of `statement`, sent through `lease` */
-function QueryExchange(query: Query, lease: Lease | null, statement: Statement): QueryExchange {
-	return {
-		...user_base(query, lease),
-		...copying(),
-		kind: "query",
-		statement,
-		cursor: query.cursor_fn ? { rows: query.cursor_rows, portal: "" } : null,
-		columns: null,
-		reader: null,
-		entry: null,
-		fresh: null,
-		previous: null,
-		prepares: false,
-		params: null,
-		formats: null,
-		describing: false,
-		described: false,
-		learn: false,
-		verify: false,
-		bound: false,
-		suspended: false,
-		awaiting: false,
-		last: null,
-		retried: false,
-		original: null,
-	};
-}
-
-/** @returns a new exchange of the simple protocol, for `query`, of `query_text`, sent through `lease` */
-function SimpleExchange(query: Query, lease: Lease | null, query_text: string): SimpleExchange {
-	return {
-		...user_base(query, lease),
-		...copying(),
-		kind: "simple",
-		text: query_text,
-		results: [],
-		columns: null,
-		reader: null,
-	};
-}
-
-/**
- * @param origin - the cursor's exchange
- * @param end - whether the step closes the cursor
- * @param failure - what the cursor's callback threw, which the step fails its query with
- * @returns a new step of the cursor
- */
-function StepExchange(origin: CursorExchange, end: boolean, failure: Failure | null): StepExchange {
-	return {
-		...user_base(origin.query, origin.lease),
-		kind: "step",
-		origin,
-		end,
-		failure,
-		columns: origin.columns,
-		reader: null,
-		suspended: false,
-		last: null,
-	};
-}
-
-/**
- * @param lease - the lease that the describe is sent through, or null for the pool's own
- * @param statement_text - the statement's text
- * @param oids - the types of the parameters that the caller knows; 0 for one to describe
- * @param resolve - gets the statement's description
- * @param reject - gets the error that the server answered with
- * @returns a new Describe of the statement
- */
-function DescribeExchange(
-	lease: Lease | null,
-	statement_text: string,
-	oids: number[],
-	resolve: (description: Description) => void,
-	reject: (error: unknown) => void,
-	onwrite: (() => void) | null,
-): DescribeExchange {
-	return {
-		...base(lease, null),
-		kind: "describe",
-		query: null,
-		text: statement_text,
-		oids,
-		params: null,
-		columns: null,
-		resolve,
-		reject,
-		onwrite,
-	};
-}
-
-/** @returns a new exchange of the connection's own: the rollback of an unsafe transaction */
-function InternalExchange(): InternalExchange {
-	return { ...base(null, null), kind: "internal", query: null };
-}
-
-/**
- * @param error - the error that the query failed with before it was written, or null for a step that
- *   only closes a cursor
- * @param origin - for a step: the cursor's exchange
- * @returns a new local exchange for `query`, sent through `lease`: see LocalExchange
- */
-function LocalExchange(
-	query: Query,
-	lease: Lease | null,
-	error: Failure | null,
-	origin: CursorExchange | null,
-): LocalExchange {
-	return { ...user_base(query, lease), kind: "local", origin, own: error };
-}
-
-/**
- * @param name - the name of the prepared statement on the connection
- * @param oids - the types of the parameters, or null until the server has described them
- * @returns the connection's cache entry for a prepared statement
- */
-function Entry(name: string, oids: number[] | null): Entry {
-	return {
-		name,
-		oids,
-		columns: null,
-		// What #binary_columns() gives for `columns`, once they are known
-		binary: null,
-		serializers: null,
-		state: "parsing",
-		version: -1,
-	};
-}
-
-function Rows(columns: Column[]): Shape {
-	let state = states.get(columns);
-	if (state === undefined) {
-		state = {
-			columns,
-			seen: 0,
-			object: null,
-			array: null,
-			compilable: compiles && columns.length <= 512,
-		};
-		states.set(columns, state);
-	}
-	return state;
-}
-
-function read(state: Shape, array: boolean, from: From) {
-	const kind = array ? "array" : "object";
-
-	if (state[kind] !== null) {
-		return state[kind];
-	}
-
-	if (!state.compilable || ++state.seen < after) {
-		return null;
-	}
-
-	try {
-		return (state[kind] = compile(state.columns, array, from));
-	} catch (error) {
-		compiles = state.compilable = false;
-		log.connection.info(
-			"cannot compile row readers; reading rows with the slower generic reader: {reason}",
-			{ reason: reason(error), error },
-		);
-		return null;
-	}
-}
-
-/**
- * @param columns - the columns of a row; Rows() compiles at most 512
- * @param array - whether the reader gives the row as an array of its values, else as an object
- * @param from - the transform of each value, if any
- * @returns a reader of a row of `columns`, which starts at the first column's length in a DataRow
- *   and reads each value as #DataRow() reads it when no reader is compiled; a column named
- *   `__proto__` becomes an own property of the row, as in #DataRow(). Throws where code may not be
- *   made from text (a Content Security Policy), after which read() compiles nothing more.
- */
-export function compile(columns: Column[], array: boolean, from: From) {
-	const locals: string[] = [],
-		body = ["let l = 0"],
-		at = "x, i, i + l";
-
-	columns.forEach((c, j) => {
-		if (c.decode) {
-			locals.push("d" + j + " = c[" + j + "].decode");
-		} else if (c.parser) {
-			locals.push("p" + j + " = c[" + j + "].parser");
-		}
-		const value = c.decode
-			? "d" + j + "(" + at + ")"
-			: c.parser
-				? "p" + j + "(text(" + at + "))"
-				: "text(" + at + ")";
-		body.push(
-			"l = (x[i] << 24) | (x[i + 1] << 16) | (x[i + 2] << 8) | x[i + 3]",
-			"i += 4",
-			"let v" + j + " = null",
-			"l !== -1 && (v" + j + " = " + value + ", i += l)",
-			from ? "v" + j + " = from(v" + j + ", c[" + j + "])" : "",
-		);
-	});
-
-	body.push(
-		array
-			? "return [" + columns.map((c, j) => "v" + j).join(",") + "]"
-			: "return {" + columns.map((c, j) => key(c.name) + ":v" + j).join(",") + "}",
-	);
-
-	// oxlint-disable-next-line typescript/no-implied-eval -- compiles the reader of one row shape from the code above
-	return new Function(
-		"c",
-		"text",
-		"from",
-		(locals.length ? "const " + locals.join(", ") + "\n" : "") +
-			"return function row(x, i) {\n" +
-			body.filter(Boolean).join("\n") +
-			"\n}",
-	)(columns, text, from);
 }
