@@ -42,6 +42,141 @@ export type CursorFn = (rows: any) => unknown;
 
 export const CLOSE = {};
 
+function context(q: Query): postgres.QueryTrace {
+	const options = q.handler.options;
+	let text = null;
+	if (q.strings.length) {
+		try {
+			text = q.text;
+		} catch {
+			text = null;
+		}
+	}
+	return {
+		query: text,
+		parameters: undefined,
+		database: options.database,
+		user: user_name(options),
+		host: null,
+		port: null,
+		connection: null,
+		statement: null,
+		command: null,
+		count: null,
+		queued: now(),
+		sent: null,
+		firstByte: null,
+		complete: null,
+	};
+}
+
+/**
+ * @returns the text of `q` for a log line: the built text, or the strings of an unbuilt query
+ *   around an ellipsis for each parameter; "" if the strings cannot be shown (a toString() of the
+ *   application's threw)
+ */
+function text_of(q: Query) {
+	try {
+		return excerpt(q.built ? q.built.text : q.strings.join("…"));
+	} catch {
+		return "";
+	}
+}
+
+/**
+ * Logs that `q` has settled: at debug; or at warning if it ran for `slow_query_ms` or more on the
+ * server, unless it is a cursor or a COPY stream, which the application paces. A query's time is
+ * counted from when it reached the head of its connection's pipeline (the server works on it from
+ * then on), or from its write if it never did; what came before counts as queued.
+ * @param error - what `q` was rejected with; null if it resolved
+ * @param result - what `q` resolved with: a Result, or a COPY stream
+ */
+function logged(q: Query, error: unknown, result: unknown) {
+	// Not the pool's own queries (the lookup of the types), which run without run()
+	if (q.started === null) {
+		return;
+	}
+
+	const { options } = q.handler,
+		t = options.timers.now(),
+		from = q.headed ?? q.written,
+		ms = t - (from ?? q.started),
+		slow = q.headed !== null && ms >= slow_query_ms && !q.cursor_fn && !q.streaming;
+	if (!slow && !log.query.enabled("debug")) {
+		return;
+	}
+
+	const c = q.connection,
+		done =
+			result && typeof result === "object" && "command" in result
+				? (result as { command: string | null; count: number | null })
+				: null,
+		prefix = slow ? "slow query" : "query";
+	let template: string;
+	if (error && from === null) {
+		template =
+			"query to {target} failed after {wait} ms in the queue, before it was sent: {reason}; sql: {text}";
+	} else if (error) {
+		template =
+			prefix +
+			" on connection {id} to {target} failed after {ms} ms, queued {wait} ms before: {reason}; sql: {text}";
+	} else {
+		template =
+			prefix +
+			" on connection {id} to {target} took {ms} ms, queued {wait} ms before" +
+			(done && done.command ? " ({command}" + (done.count !== null ? " {count}" : "") + ")" : "") +
+			"; sql: {text}";
+	}
+	log_at(log.query, slow ? "warning" : "debug", template, {
+		id: c ? c.id : null,
+		target: c ? target(options, c.host, c.port) : target(options),
+		ms: Math.round(ms),
+		wait: Math.round((from ?? t) - q.started),
+		command: done ? done.command : null,
+		count: done ? done.count : null,
+		text: text_of(q),
+		reason: error ? reason(error) : null,
+	});
+}
+
+/** Logs that `q` has settled, and ends its trace, if it has one, with `error` (null for success) and `result` */
+function traced(q: Query, error: unknown, result?: unknown) {
+	logged(q, error, result);
+	const x = q.trace,
+		t = channels.query;
+	if (x === null || t === null) {
+		return;
+	}
+	q.trace = null;
+	x.complete = now();
+	if (result && typeof result === "object" && "command" in result) {
+		// A Result, or a COPY stream once it has finished
+		const done = result as { command: string | null; count: number | null };
+		x.command = done.command;
+		x.count = done.count;
+	}
+	finish(t, x, error, result);
+}
+
+function trim(stack: string) {
+	const lines = stack.split("\n"),
+		i = lines.findIndex((line, j) => j > 0 && !ours(line));
+
+	return i === -1 ? stack : lines.slice(0, i + 1).join("\n");
+}
+
+function located() {
+	const limit = Error.stackTraceLimit;
+	Error.stackTraceLimit = 8;
+	try {
+		return trim(new Error().stack || "");
+	} catch {
+		return "";
+	} finally {
+		Error.stackTraceLimit = limit;
+	}
+}
+
 export class Query extends Promise<any> {
 	/**
 	 * Settles this Query's promise (and, for the async iterator of a cursor, its current next());
@@ -437,139 +572,4 @@ export class Query extends Promise<any> {
 		this.handle();
 		return super.finally(fn);
 	}
-}
-
-function context(q: Query): postgres.QueryTrace {
-	const options = q.handler.options;
-	let text = null;
-	if (q.strings.length) {
-		try {
-			text = q.text;
-		} catch {
-			text = null;
-		}
-	}
-	return {
-		query: text,
-		parameters: undefined,
-		database: options.database,
-		user: user_name(options),
-		host: null,
-		port: null,
-		connection: null,
-		statement: null,
-		command: null,
-		count: null,
-		queued: now(),
-		sent: null,
-		firstByte: null,
-		complete: null,
-	};
-}
-
-/**
- * Logs that `q` has settled: at debug; or at warning if it ran for `slow_query_ms` or more on the
- * server, unless it is a cursor or a COPY stream, which the application paces. A query's time is
- * counted from when it reached the head of its connection's pipeline (the server works on it from
- * then on), or from its write if it never did; what came before counts as queued.
- * @param error - what `q` was rejected with; null if it resolved
- * @param result - what `q` resolved with: a Result, or a COPY stream
- */
-function logged(q: Query, error: unknown, result: unknown) {
-	// Not the pool's own queries (the lookup of the types), which run without run()
-	if (q.started === null) {
-		return;
-	}
-
-	const { options } = q.handler,
-		t = options.timers.now(),
-		from = q.headed ?? q.written,
-		ms = t - (from ?? q.started),
-		slow = q.headed !== null && ms >= slow_query_ms && !q.cursor_fn && !q.streaming;
-	if (!slow && !log.query.enabled("debug")) {
-		return;
-	}
-
-	const c = q.connection,
-		done =
-			result && typeof result === "object" && "command" in result
-				? (result as { command: string | null; count: number | null })
-				: null,
-		prefix = slow ? "slow query" : "query";
-	let template: string;
-	if (error && from === null) {
-		template =
-			"query to {target} failed after {wait} ms in the queue, before it was sent: {reason}; sql: {text}";
-	} else if (error) {
-		template =
-			prefix +
-			" on connection {id} to {target} failed after {ms} ms, queued {wait} ms before: {reason}; sql: {text}";
-	} else {
-		template =
-			prefix +
-			" on connection {id} to {target} took {ms} ms, queued {wait} ms before" +
-			(done && done.command ? " ({command}" + (done.count !== null ? " {count}" : "") + ")" : "") +
-			"; sql: {text}";
-	}
-	log_at(log.query, slow ? "warning" : "debug", template, {
-		id: c ? c.id : null,
-		target: c ? target(options, c.host, c.port) : target(options),
-		ms: Math.round(ms),
-		wait: Math.round((from ?? t) - q.started),
-		command: done ? done.command : null,
-		count: done ? done.count : null,
-		text: text_of(q),
-		reason: error ? reason(error) : null,
-	});
-}
-
-/**
- * @returns the text of `q` for a log line: the built text, or the strings of an unbuilt query
- *   around an ellipsis for each parameter; "" if the strings cannot be shown (a toString() of the
- *   application's threw)
- */
-function text_of(q: Query) {
-	try {
-		return excerpt(q.built ? q.built.text : q.strings.join("…"));
-	} catch {
-		return "";
-	}
-}
-
-/** Logs that `q` has settled, and ends its trace, if it has one, with `error` (null for success) and `result` */
-function traced(q: Query, error: unknown, result?: unknown) {
-	logged(q, error, result);
-	const x = q.trace,
-		t = channels.query;
-	if (x === null || t === null) {
-		return;
-	}
-	q.trace = null;
-	x.complete = now();
-	if (result && typeof result === "object" && "command" in result) {
-		// A Result, or a COPY stream once it has finished
-		const done = result as { command: string | null; count: number | null };
-		x.command = done.command;
-		x.count = done.count;
-	}
-	finish(t, x, error, result);
-}
-
-function located() {
-	const limit = Error.stackTraceLimit;
-	Error.stackTraceLimit = 8;
-	try {
-		return trim(new Error().stack || "");
-	} catch {
-		return "";
-	} finally {
-		Error.stackTraceLimit = limit;
-	}
-}
-
-function trim(stack: string) {
-	const lines = stack.split("\n"),
-		i = lines.findIndex((line, j) => j > 0 && !ours(line));
-
-	return i === -1 ? stack : lines.slice(0, i + 1).join("\n");
 }
