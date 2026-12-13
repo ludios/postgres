@@ -53,20 +53,6 @@ type Rule = {
 	read?: (value: unknown, source: string) => unknown;
 };
 
-export default Object.assign(Postgres, {
-	PostgresError,
-	BigInt: {
-		to: 20,
-		from: [20],
-		parse: (x: string) => BigInt(x),
-		serialize: (x: bigint) => x.toString(),
-	},
-});
-
-throw_on_casing_transforms(Postgres);
-
-export { PostgresError };
-
 /**
  * @param types - the custom types (of `options.types`), by name
  * @returns `sql.types`: a function that makes a Parameter of a type that is given by its OID, with
@@ -89,439 +75,6 @@ function typed_parameters(types: Record<string, PostgresType>) {
 		}),
 	);
 	return typed;
-}
-
-function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
-	const options = parse_options(a, b),
-		types = options.shared_types || new Types(options),
-		pool = new Pool(options, types),
-		subscriptions = options.no_subscribe
-			? null
-			: new Subscribe(Postgres, { ...options, shared_types: types }),
-		listener = new Listen(options);
-
-	if (types.named && !options.fetch_types) {
-		throw Errors.generic(
-			"TYPE_NOT_FOUND",
-			"Custom types given by name need fetch_types to look them up",
-		);
-	}
-
-	options.resolve = (type) => types.resolve(type);
-	options.parsers = view(types.parsers, (oid) => types.parser(oid));
-	options.serializers = view(types.serializers, (oid) => types.serializer(oid));
-
-	const typed = typed_parameters(options.types),
-		// A query's handler has the pool's cancel() as a function of its own
-		cancel = (q: Query) => pool.cancel(q),
-		sql = Sql(handler);
-
-	Object.defineProperties(sql, {
-		parameters: { get: () => options.parameters, enumerable: true },
-		stats: { get: () => pool.stats, enumerable: true },
-	});
-
-	Object.assign(sql, {
-		largeObject: largeObject.bind(null, sql),
-		// The replication pool is a property of the function too, as it always was
-		subscribe: subscriptions
-			? Object.assign(
-					(...args: Parameters<Subscribe["subscribe"]>) => subscriptions.subscribe(...args),
-					{ sql: subscriptions.sql },
-				)
-			: null,
-		CLOSE,
-		END: CLOSE,
-		PostgresError,
-		options,
-		reserve,
-		listen: (name: string, fn: Listener["fn"], onlisten?: Listener["onlisten"]) =>
-			listener.listen(name, fn, onlisten),
-		begin,
-		close,
-		end,
-	});
-
-	if (Symbol.asyncDispose) {
-		sql[Symbol.asyncDispose] = () => end();
-	}
-
-	return sql;
-
-	function handler(q: Query) {
-		pool.query(q);
-	}
-
-	/**
-	 * @param fn - called with each Query that the returned `sql` makes, to run it; its `cancel`
-	 *   property, if it has one, cancels a Query (else the pool's does)
-	 * @returns a new `sql`, without the properties that only some `sql`s have (such as `begin`
-	 *   or `release`), which the callers add
-	 */
-	function Sql(fn: ((q: Query) => void) & { cancel?: Handler["cancel"] }): any {
-		const handle: Handler = Object.assign(fn, {
-			debug: options.debug,
-			options,
-			cancel: fn.cancel || cancel,
-		});
-
-		Object.assign(sql, {
-			types: typed,
-			typed,
-			unsafe,
-			notify,
-			array,
-			json,
-			file,
-		});
-
-		return sql;
-
-		function sql(strings: TemplateStringsArray, ...args: any[]): Query;
-		function sql(identifier: string): Identifier;
-		function sql(first: any, ...rest: any[]): Builder;
-		function sql(strings: unknown, ...args: unknown[]) {
-			return is_template(strings)
-				? new Query(strings, args, handle)
-				: typeof strings === "string" && !args.length
-					? new Identifier(
-							options.transform.column.to ? options.transform.column.to(strings) : strings,
-						)
-					: new Builder(strings, args);
-		}
-
-		function unsafe(string: string, args: unknown[] = [], query_options: QueryOptions = {}) {
-			if (arguments.length === 2 && !Array.isArray(args)) {
-				query_options = args;
-				args = [];
-			}
-			return new Query([string], args, handle, {
-				prepare: false,
-				...query_options,
-				simple: "simple" in query_options ? query_options.simple : args.length === 0,
-			});
-		}
-
-		async function notify(channel: string, payload: string) {
-			// oxlint-disable-next-line typescript/no-unnecessary-type-conversion -- a JavaScript caller may pass a number, which pg_notify(text, text) would refuse
-			return await sql`select pg_notify(${channel}, ${"" + payload})`;
-		}
-
-		function file(path: string, args: unknown[] = [], query_options: QueryOptions = {}) {
-			if (arguments.length === 2 && !Array.isArray(args)) {
-				query_options = args;
-				args = [];
-			}
-			// Runs the query once the file is read; otherwise the handler
-			const file_handler: Handler = Object.assign((query: Query) => {
-				fs.readFile(path, "utf8", (err, string) => {
-					if (err) {
-						query.reject(err);
-						return;
-					}
-					query.strings = [string];
-					handle(query);
-				});
-			}, handle);
-			return new Query([], args, file_handler, {
-				...query_options,
-				simple: "simple" in query_options ? query_options.simple : args.length === 0,
-			});
-		}
-	}
-
-	async function reserve() {
-		const lease = await pool.acquire("reserve"),
-			reserved = Sql(Object.assign((q: Query) => lease.send(q), { cancel }));
-
-		reserved.release = () => lease.release();
-		if (Symbol.dispose) {
-			reserved[Symbol.dispose] = reserved.release;
-		}
-		if (Symbol.asyncDispose) {
-			reserved[Symbol.asyncDispose] = async () => reserved.release();
-		}
-		return reserved;
-	}
-
-	function begin(first: string | Body, second?: Body) {
-		const [mode, fn] = second ? [first as string, second] : ["", first as Body],
-			t = channels.transaction;
-		if (!t || !active(t)) {
-			return transaction(mode, fn, null);
-		}
-
-		const context: postgres.TransactionTrace = {
-			mode,
-			database: options.database,
-			user: user_name(options),
-			connection: null,
-			host: null,
-			port: null,
-			outcome: null,
-		};
-		const promise = start(t, context, () => transaction(mode, fn, context));
-
-		return promise.then(
-			(result) => {
-				finish(t, context, null, result);
-				return result;
-			},
-			(error) => {
-				finish(t, context, error);
-				throw error;
-			},
-		);
-	}
-
-	async function transaction(mode: string, fn: Body, context: postgres.TransactionTrace | null) {
-		const lease = await pool.acquire("transaction");
-
-		let savepoints = 0,
-			prepare: string | null = null;
-
-		if (context) {
-			Object.assign(context, {
-				connection: lease.connection.id,
-				host: lease.connection.host,
-				port: lease.connection.port,
-			});
-		}
-
-		try {
-			await control(lease, "begin " + mode.replace(/[^a-z ]/gi, ""));
-			const done = scope(fn);
-			done.catch(() => {});
-			return await Promise.race([done, lease.closed]);
-		} finally {
-			lease.release();
-		}
-
-		/**
-		 * Runs `body` in the transaction, or in a savepoint named `name`; `inside` says whether a
-		 * nested begin() is the caller, `above` whether an outer savepoint was rolled back, and `outer`
-		 * whether the transaction or an outer savepoint is ending
-		 */
-		async function scope(
-			body: Body,
-			name?: string | null,
-			inside?: boolean,
-			above = () => false,
-			outer = () => false,
-		) {
-			// What the callback does through `scoped`, which its callbacks record: the rollback that
-			// sql.rollback() sent; the error of a query of the callback's that failed; the error that the
-			// queries after the rollback are rejected with
-			const did: { rolled: Promise<void> | null; uncaught: unknown; after: Failure | null } = {
-				rolled: null,
-				uncaught: null,
-				after: null,
-			};
-			let result: unknown,
-				// Whether this scope's COMMIT, PREPARE TRANSACTION, ROLLBACK or ROLLBACK TO is to be
-				// sent, or its callback (a savepoint's) has returned, after which a query of the
-				// callback's would run outside the scope
-				ending = false;
-
-			if (above()) {
-				throw rolled_back();
-			}
-			if (outer()) {
-				throw Errors.generic(
-					"UNSAFE_TRANSACTION",
-					"The transaction or savepoint that this savepoint would be in has ended",
-				);
-			}
-
-			const stopped = () => !!did.rolled || above(),
-				over = () => ending || outer(),
-				// A savepoint ends with the scope that it is in, too
-				ended = () =>
-					Errors.generic(
-						"UNSAFE_TRANSACTION",
-						name ? "The savepoint has ended" : "The transaction has ended",
-					),
-				scoped = Sql(
-					Object.assign(
-						(q: Query) => {
-							if (stopped()) {
-								q.reject(did.after || (did.after = rolled_back()));
-								return;
-							}
-							if (over()) {
-								q.reject(query_error(ended(), q, options.debug));
-								return;
-							}
-							q.catch((e) => {
-								if (!did.uncaught) {
-									did.uncaught = e;
-								}
-							});
-							lease.send(q);
-						},
-						{ cancel },
-					),
-				);
-
-			scoped.savepoint = savepoint;
-			scoped.begin = nested;
-			scoped.rollback = () => {
-				if (!did.rolled) {
-					// A ROLLBACK TO of a savepoint that the server has destroyed would fail, which aborts
-					// the transaction; and one of a savepoint that has ended would undo what came after
-					if (above()) {
-						return Promise.reject(rolled_back());
-					}
-					if (over()) {
-						return Promise.reject(ended());
-					}
-					did.rolled = control(lease, name ? "rollback to " + identifier(name) : "rollback").then(
-						() => {},
-					);
-				}
-				return did.rolled;
-			};
-			scoped.prepare = (x: string) => {
-				if (inside) {
-					throw Errors.generic(
-						"NESTED_TRANSACTION_MODE",
-						"A nested transaction can not be prepared, only the outermost one",
-					);
-				}
-				prepare = x.replace(/[^a-z0-9$\-_. ]/gi, "");
-			};
-
-			if (name) {
-				await control(lease, "savepoint " + identifier(name));
-			}
-			try {
-				result = await new Promise((resolve, reject) => {
-					const x = body(scoped);
-					Promise.resolve(Array.isArray(x) ? Promise.all(x) : x).then(resolve, reject);
-				});
-				if (did.uncaught && !stopped()) {
-					throw did.uncaught;
-				}
-				if (lease.connection.closed) {
-					throw lease.error || lease.connection.closed;
-				}
-			} catch (error) {
-				ending = true;
-				if (context && !name) {
-					context.outcome = "rollback";
-				}
-				if (stopped()) {
-					if (did.rolled) {
-						await did.rolled.catch(() => {});
-					}
-				} else if (!lease.connection.closed && !outer()) {
-					// With outer() true, the scope that this savepoint is in has ended it already, and
-					// a ROLLBACK TO would fail, which aborts the transaction
-					try {
-						await control(lease, name ? "rollback to " + identifier(name) : "rollback");
-					} catch (failure) {
-						log.connection.warn(
-							"{rollback} on connection {id} to {target} failed, so the caller gets its error ({reason}) instead of the one that caused the rollback: {original}",
-							{
-								rollback: name ? "ROLLBACK TO SAVEPOINT " + name : "ROLLBACK",
-								id: lease.connection.id,
-								target: target(options, lease.connection.host, lease.connection.port),
-								original: reason(error),
-								reason: reason(failure),
-								error: failure,
-							},
-						);
-						throw failure;
-					}
-				}
-				throw (error instanceof PostgresError && error.code === "25P02" && did.uncaught) || error;
-			}
-
-			if (stopped()) {
-				if (did.rolled) {
-					await did.rolled;
-				}
-				if (context && !name) {
-					context.outcome = "rollback";
-				}
-
-				if (did.after) {
-					throw did.after;
-				}
-
-				return result;
-			}
-
-			if (!name) {
-				ending = true;
-				const done = await control(
-					lease,
-					prepare ? "prepare transaction '" + prepare.replace(/'/g, "''") + "'" : "commit",
-				);
-				if (context) {
-					context.outcome = prepare ? "prepare" : done.command === "COMMIT" ? "commit" : "rollback";
-				}
-
-				if (!prepare && done.command !== "COMMIT") {
-					throw Errors.generic(
-						"TRANSACTION_ROLLED_BACK",
-						"The server rolled back the transaction instead of committing it",
-					);
-				}
-			} else {
-				// A savepoint ends with its callback: what its `sql` sends later would run outside it
-				ending = true;
-			}
-
-			return result;
-
-			function savepoint(label: unknown, callback?: Body) {
-				if (is_template(label)) {
-					return savepoint((sp: any) => sp.apply(sp, arguments));
-				}
-
-				// With one argument, that is the callback, and there is no label; a falsy label is none too
-				const inner = callback === undefined ? (label as Body) : callback,
-					suffix = callback !== undefined && label ? "_" + (label as string) : "";
-				return scope(inner, "s" + savepoints++ + suffix, false, stopped, over);
-			}
-
-			async function nested(first: string | Body, second?: Body) {
-				const [inner, callback] = second ? [first as string, second] : ["", first as Body];
-
-				if (normal(inner) && normal(inner) !== normal(mode)) {
-					throw Errors.generic(
-						"NESTED_TRANSACTION_MODE",
-						"A nested transaction runs in a savepoint, which can not change the transaction mode",
-					);
-				}
-
-				return scope(callback, "s" + savepoints++, true, stopped, over);
-			}
-		}
-	}
-
-	function control(lease: Lease, text: string) {
-		const q = new Query(
-			[text],
-			[],
-			Object.assign((query: Query) => lease.send(query), { options, cancel }),
-			{ simple: true },
-		);
-		return q.execute();
-	}
-
-	async function end(end_options?: { timeout?: number | null }) {
-		await Promise.all([
-			listener.end(),
-			subscriptions ? subscriptions.sql.end({ timeout: 0 }) : null,
-		]);
-		return pool.end(end_options);
-	}
-
-	function close() {
-		return pool.close();
-	}
 }
 
 function json(x: unknown) {
@@ -1289,6 +842,125 @@ export type Options = postgres.ParsedOptions<Record<string, any>> & {
 	resolve: Types["resolve"];
 };
 
+/** A transform's `from` and `to` */
+type Pair = { from?: (...args: any[]) => any; to?: (...args: any[]) => any };
+
+/**
+ * @returns the `from` and `to` of transform `x`, which a user gives as an object, or as a function:
+ *   its `from`, and its `to` property, if it has one, as the `to`
+ */
+function pair(x: (((...args: any[]) => any) & { to?: Pair["to"] }) | Pair | undefined): Pair {
+	return typeof x === "function" ? { from: x, to: x.to } : { from: x && x.from, to: x && x.to };
+}
+
+function parse_transform(x: NonNullable<postgres.Options["transform"]>) {
+	return { undefined: x.undefined, column: pair(x.column), value: pair(x.value), row: pair(x.row) };
+}
+
+function decode(x: string) {
+	try {
+		return decodeURIComponent(x);
+	} catch {
+		return x;
+	}
+}
+
+/**
+ * @param search - the query of a url, after its "?"
+ * @returns its parameters by name, the last of each name, decoded as libpq decodes them: a percent
+ *          escape is its character, and a "+" stays a "+" (and does not become a space, as in a form)
+ */
+function parameters(search: string) {
+	const x = new Map<string, string>();
+	for (const parameter of search.split("&")) {
+		if (parameter) {
+			const eq = parameter.indexOf("=");
+			x.set(
+				decode(eq === -1 ? parameter : parameter.slice(0, eq)),
+				eq === -1 ? "" : decode(parameter.slice(eq + 1)),
+			);
+		}
+	}
+	return x;
+}
+
+function split(x: string, decoded = (s: string) => s) {
+	return x
+		.split(",")
+		.filter(Boolean)
+		.map((item): Target => {
+			const m = item.match(/^\[([^\]]*)\](?::(\d*))?$/) ||
+				item.match(/^([^:]*)(?::(\d*))?$/) || [item, item];
+			return [decoded(m[1]), m[2] ? +m[2] : null];
+		});
+}
+
+function parse_url(url: unknown) {
+	if (!url || typeof url !== "string") {
+		return { url: { searchParams: new Map() }, targets: [] as Target[] };
+	}
+
+	const rest = url.slice(url.indexOf("://") + 3),
+		end = rest.search(/[/?]/),
+		authority = end === -1 ? rest : rest.slice(0, end),
+		at = authority.lastIndexOf("@"),
+		userinfo = at === -1 ? "" : authority.slice(0, at),
+		colon = userinfo.indexOf(":"),
+		tail = new URL("postgres://x" + (end === -1 ? "" : rest.slice(end)));
+
+	return {
+		url: {
+			username: decode(colon === -1 ? userinfo : userinfo.slice(0, colon)),
+			password: colon === -1 ? "" : decode(userinfo.slice(colon + 1)),
+			pathname: decode(tail.pathname),
+			searchParams: parameters(tail.search.slice(1)),
+		},
+		targets: authority.slice(at + 1) ? split(authority.slice(at + 1), decode) : [],
+	};
+}
+
+function hosts(
+	o: Record<string, any>,
+	query: Record<string, string>,
+	url: ReturnType<typeof parse_url>,
+	env: NodeJS.ProcessEnv,
+): Target[] {
+	const given = o.hostname || o.host || query.host;
+	if (given) {
+		return Array.isArray(given) ? given.map((x: string): Target => [x, null]) : split(given);
+	}
+
+	if (url.targets.some(([x]) => x)) {
+		return url.targets;
+	}
+
+	return split(env.PGHOST || "localhost").map(([x, p], i): Target => [
+		x,
+		p || (url.targets[i] && url.targets[i][1]) || null,
+	]);
+}
+
+function passfile(env: NodeJS.ProcessEnv) {
+	try {
+		return (
+			env.PGPASSFILE ||
+			(process.platform === "win32"
+				? (env.APPDATA || "") + "\\postgresql\\pgpass.conf"
+				: os.homedir() + "/.pgpass")
+		);
+	} catch {
+		return null;
+	}
+}
+
+function os_username() {
+	try {
+		return os.userInfo().username;
+	} catch {
+		return process.env.USERNAME || process.env.USER || process.env.LOGNAME;
+	}
+}
+
 /**
  * Reads the options of a pool from the url, the options object and the environment variables.
  *
@@ -1431,128 +1103,456 @@ function parse_options(a?: string | Record<string, any>, b?: Record<string, any>
 	return options as Options;
 }
 
-/** A transform's `from` and `to` */
-type Pair = { from?: (...args: any[]) => any; to?: (...args: any[]) => any };
-
-function parse_transform(x: NonNullable<postgres.Options["transform"]>) {
-	return { undefined: x.undefined, column: pair(x.column), value: pair(x.value), row: pair(x.row) };
-}
-
-/**
- * @returns the `from` and `to` of transform `x`, which a user gives as an object, or as a function:
- *   its `from`, and its `to` property, if it has one, as the `to`
- */
-function pair(x: (((...args: any[]) => any) & { to?: Pair["to"] }) | Pair | undefined): Pair {
-	return typeof x === "function" ? { from: x, to: x.to } : { from: x && x.from, to: x && x.to };
-}
-
-function parse_url(url: unknown) {
-	if (!url || typeof url !== "string") {
-		return { url: { searchParams: new Map() }, targets: [] as Target[] };
-	}
-
-	const rest = url.slice(url.indexOf("://") + 3),
-		end = rest.search(/[/?]/),
-		authority = end === -1 ? rest : rest.slice(0, end),
-		at = authority.lastIndexOf("@"),
-		userinfo = at === -1 ? "" : authority.slice(0, at),
-		colon = userinfo.indexOf(":"),
-		tail = new URL("postgres://x" + (end === -1 ? "" : rest.slice(end)));
-
-	return {
-		url: {
-			username: decode(colon === -1 ? userinfo : userinfo.slice(0, colon)),
-			password: colon === -1 ? "" : decode(userinfo.slice(colon + 1)),
-			pathname: decode(tail.pathname),
-			searchParams: parameters(tail.search.slice(1)),
-		},
-		targets: authority.slice(at + 1) ? split(authority.slice(at + 1), decode) : [],
-	};
-}
-
-/**
- * @param search - the query of a url, after its "?"
- * @returns its parameters by name, the last of each name, decoded as libpq decodes them: a percent
- *          escape is its character, and a "+" stays a "+" (and does not become a space, as in a form)
- */
-function parameters(search: string) {
-	const x = new Map<string, string>();
-	for (const parameter of search.split("&")) {
-		if (parameter) {
-			const eq = parameter.indexOf("=");
-			x.set(
-				decode(eq === -1 ? parameter : parameter.slice(0, eq)),
-				eq === -1 ? "" : decode(parameter.slice(eq + 1)),
-			);
-		}
-	}
-	return x;
-}
-
-function decode(x: string) {
-	try {
-		return decodeURIComponent(x);
-	} catch {
-		return x;
-	}
-}
-
-function hosts(
-	o: Record<string, any>,
-	query: Record<string, string>,
-	url: ReturnType<typeof parse_url>,
-	env: NodeJS.ProcessEnv,
-): Target[] {
-	const given = o.hostname || o.host || query.host;
-	if (given) {
-		return Array.isArray(given) ? given.map((x: string): Target => [x, null]) : split(given);
-	}
-
-	if (url.targets.some(([x]) => x)) {
-		return url.targets;
-	}
-
-	return split(env.PGHOST || "localhost").map(([x, p], i): Target => [
-		x,
-		p || (url.targets[i] && url.targets[i][1]) || null,
-	]);
-}
-
-function split(x: string, decoded = (s: string) => s) {
-	return x
-		.split(",")
-		.filter(Boolean)
-		.map((item): Target => {
-			const m = item.match(/^\[([^\]]*)\](?::(\d*))?$/) ||
-				item.match(/^([^:]*)(?::(\d*))?$/) || [item, item];
-			return [decoded(m[1]), m[2] ? +m[2] : null];
-		});
-}
-
-function passfile(env: NodeJS.ProcessEnv) {
-	try {
-		return (
-			env.PGPASSFILE ||
-			(process.platform === "win32"
-				? (env.APPDATA || "") + "\\postgresql\\pgpass.conf"
-				: os.homedir() + "/.pgpass")
-		);
-	} catch {
-		return null;
-	}
-}
-
-function os_username() {
-	try {
-		return os.userInfo().username;
-	} catch {
-		return process.env.USERNAME || process.env.USER || process.env.LOGNAME;
-	}
-}
-
 /** @returns `known` seen through `get`: reading an oid gives what get() gives for it */
 function view<T extends object>(known: T, get: (oid: number) => unknown) {
 	return new Proxy(known, {
 		get: (x, oid) => (typeof oid === "symbol" ? Reflect.get(x, oid) : get(+oid)),
 	});
 }
+
+function Postgres(a?: string | Record<string, any>, b?: Record<string, any>) {
+	const options = parse_options(a, b),
+		types = options.shared_types || new Types(options),
+		pool = new Pool(options, types),
+		subscriptions = options.no_subscribe
+			? null
+			: new Subscribe(Postgres, { ...options, shared_types: types }),
+		listener = new Listen(options);
+
+	if (types.named && !options.fetch_types) {
+		throw Errors.generic(
+			"TYPE_NOT_FOUND",
+			"Custom types given by name need fetch_types to look them up",
+		);
+	}
+
+	options.resolve = (type) => types.resolve(type);
+	options.parsers = view(types.parsers, (oid) => types.parser(oid));
+	options.serializers = view(types.serializers, (oid) => types.serializer(oid));
+
+	const typed = typed_parameters(options.types),
+		// A query's handler has the pool's cancel() as a function of its own
+		cancel = (q: Query) => pool.cancel(q),
+		sql = Sql(handler);
+
+	Object.defineProperties(sql, {
+		parameters: { get: () => options.parameters, enumerable: true },
+		stats: { get: () => pool.stats, enumerable: true },
+	});
+
+	Object.assign(sql, {
+		largeObject: largeObject.bind(null, sql),
+		// The replication pool is a property of the function too, as it always was
+		subscribe: subscriptions
+			? Object.assign(
+					(...args: Parameters<Subscribe["subscribe"]>) => subscriptions.subscribe(...args),
+					{ sql: subscriptions.sql },
+				)
+			: null,
+		CLOSE,
+		END: CLOSE,
+		PostgresError,
+		options,
+		reserve,
+		listen: (name: string, fn: Listener["fn"], onlisten?: Listener["onlisten"]) =>
+			listener.listen(name, fn, onlisten),
+		begin,
+		close,
+		end,
+	});
+
+	if (Symbol.asyncDispose) {
+		sql[Symbol.asyncDispose] = () => end();
+	}
+
+	return sql;
+
+	function handler(q: Query) {
+		pool.query(q);
+	}
+
+	/**
+	 * @param fn - called with each Query that the returned `sql` makes, to run it; its `cancel`
+	 *   property, if it has one, cancels a Query (else the pool's does)
+	 * @returns a new `sql`, without the properties that only some `sql`s have (such as `begin`
+	 *   or `release`), which the callers add
+	 */
+	function Sql(fn: ((q: Query) => void) & { cancel?: Handler["cancel"] }): any {
+		const handle: Handler = Object.assign(fn, {
+			debug: options.debug,
+			options,
+			cancel: fn.cancel || cancel,
+		});
+
+		Object.assign(sql, {
+			types: typed,
+			typed,
+			unsafe,
+			notify,
+			array,
+			json,
+			file,
+		});
+
+		return sql;
+
+		function sql(strings: TemplateStringsArray, ...args: any[]): Query;
+		function sql(identifier: string): Identifier;
+		function sql(first: any, ...rest: any[]): Builder;
+		function sql(strings: unknown, ...args: unknown[]) {
+			return is_template(strings)
+				? new Query(strings, args, handle)
+				: typeof strings === "string" && !args.length
+					? new Identifier(
+							options.transform.column.to ? options.transform.column.to(strings) : strings,
+						)
+					: new Builder(strings, args);
+		}
+
+		function unsafe(string: string, args: unknown[] = [], query_options: QueryOptions = {}) {
+			if (arguments.length === 2 && !Array.isArray(args)) {
+				query_options = args;
+				args = [];
+			}
+			return new Query([string], args, handle, {
+				prepare: false,
+				...query_options,
+				simple: "simple" in query_options ? query_options.simple : args.length === 0,
+			});
+		}
+
+		async function notify(channel: string, payload: string) {
+			// oxlint-disable-next-line typescript/no-unnecessary-type-conversion -- a JavaScript caller may pass a number, which pg_notify(text, text) would refuse
+			return await sql`select pg_notify(${channel}, ${"" + payload})`;
+		}
+
+		function file(path: string, args: unknown[] = [], query_options: QueryOptions = {}) {
+			if (arguments.length === 2 && !Array.isArray(args)) {
+				query_options = args;
+				args = [];
+			}
+			// Runs the query once the file is read; otherwise the handler
+			const file_handler: Handler = Object.assign((query: Query) => {
+				fs.readFile(path, "utf8", (err, string) => {
+					if (err) {
+						query.reject(err);
+						return;
+					}
+					query.strings = [string];
+					handle(query);
+				});
+			}, handle);
+			return new Query([], args, file_handler, {
+				...query_options,
+				simple: "simple" in query_options ? query_options.simple : args.length === 0,
+			});
+		}
+	}
+
+	async function reserve() {
+		const lease = await pool.acquire("reserve"),
+			reserved = Sql(Object.assign((q: Query) => lease.send(q), { cancel }));
+
+		reserved.release = () => lease.release();
+		if (Symbol.dispose) {
+			reserved[Symbol.dispose] = reserved.release;
+		}
+		if (Symbol.asyncDispose) {
+			reserved[Symbol.asyncDispose] = async () => reserved.release();
+		}
+		return reserved;
+	}
+
+	function begin(first: string | Body, second?: Body) {
+		const [mode, fn] = second ? [first as string, second] : ["", first as Body],
+			t = channels.transaction;
+		if (!t || !active(t)) {
+			return transaction(mode, fn, null);
+		}
+
+		const context: postgres.TransactionTrace = {
+			mode,
+			database: options.database,
+			user: user_name(options),
+			connection: null,
+			host: null,
+			port: null,
+			outcome: null,
+		};
+		const promise = start(t, context, () => transaction(mode, fn, context));
+
+		return promise.then(
+			(result) => {
+				finish(t, context, null, result);
+				return result;
+			},
+			(error) => {
+				finish(t, context, error);
+				throw error;
+			},
+		);
+	}
+
+	async function transaction(mode: string, fn: Body, context: postgres.TransactionTrace | null) {
+		const lease = await pool.acquire("transaction");
+
+		let savepoints = 0,
+			prepare: string | null = null;
+
+		if (context) {
+			Object.assign(context, {
+				connection: lease.connection.id,
+				host: lease.connection.host,
+				port: lease.connection.port,
+			});
+		}
+
+		try {
+			await control(lease, "begin " + mode.replace(/[^a-z ]/gi, ""));
+			const done = scope(fn);
+			done.catch(() => {});
+			return await Promise.race([done, lease.closed]);
+		} finally {
+			lease.release();
+		}
+
+		/**
+		 * Runs `body` in the transaction, or in a savepoint named `name`; `inside` says whether a
+		 * nested begin() is the caller, `above` whether an outer savepoint was rolled back, and `outer`
+		 * whether the transaction or an outer savepoint is ending
+		 */
+		async function scope(
+			body: Body,
+			name?: string | null,
+			inside?: boolean,
+			above = () => false,
+			outer = () => false,
+		) {
+			// What the callback does through `scoped`, which its callbacks record: the rollback that
+			// sql.rollback() sent; the error of a query of the callback's that failed; the error that the
+			// queries after the rollback are rejected with
+			const did: { rolled: Promise<void> | null; uncaught: unknown; after: Failure | null } = {
+				rolled: null,
+				uncaught: null,
+				after: null,
+			};
+			let result: unknown,
+				// Whether this scope's COMMIT, PREPARE TRANSACTION, ROLLBACK or ROLLBACK TO is to be
+				// sent, or its callback (a savepoint's) has returned, after which a query of the
+				// callback's would run outside the scope
+				ending = false;
+
+			if (above()) {
+				throw rolled_back();
+			}
+			if (outer()) {
+				throw Errors.generic(
+					"UNSAFE_TRANSACTION",
+					"The transaction or savepoint that this savepoint would be in has ended",
+				);
+			}
+
+			const stopped = () => !!did.rolled || above(),
+				over = () => ending || outer(),
+				// A savepoint ends with the scope that it is in, too
+				ended = () =>
+					Errors.generic(
+						"UNSAFE_TRANSACTION",
+						name ? "The savepoint has ended" : "The transaction has ended",
+					),
+				scoped = Sql(
+					Object.assign(
+						(q: Query) => {
+							if (stopped()) {
+								q.reject(did.after || (did.after = rolled_back()));
+								return;
+							}
+							if (over()) {
+								q.reject(query_error(ended(), q, options.debug));
+								return;
+							}
+							q.catch((e) => {
+								if (!did.uncaught) {
+									did.uncaught = e;
+								}
+							});
+							lease.send(q);
+						},
+						{ cancel },
+					),
+				);
+
+			scoped.savepoint = savepoint;
+			scoped.begin = nested;
+			scoped.rollback = () => {
+				if (!did.rolled) {
+					// A ROLLBACK TO of a savepoint that the server has destroyed would fail, which aborts
+					// the transaction; and one of a savepoint that has ended would undo what came after
+					if (above()) {
+						return Promise.reject(rolled_back());
+					}
+					if (over()) {
+						return Promise.reject(ended());
+					}
+					did.rolled = control(lease, name ? "rollback to " + identifier(name) : "rollback").then(
+						() => {},
+					);
+				}
+				return did.rolled;
+			};
+			scoped.prepare = (x: string) => {
+				if (inside) {
+					throw Errors.generic(
+						"NESTED_TRANSACTION_MODE",
+						"A nested transaction can not be prepared, only the outermost one",
+					);
+				}
+				prepare = x.replace(/[^a-z0-9$\-_. ]/gi, "");
+			};
+
+			if (name) {
+				await control(lease, "savepoint " + identifier(name));
+			}
+			try {
+				result = await new Promise((resolve, reject) => {
+					const x = body(scoped);
+					Promise.resolve(Array.isArray(x) ? Promise.all(x) : x).then(resolve, reject);
+				});
+				if (did.uncaught && !stopped()) {
+					throw did.uncaught;
+				}
+				if (lease.connection.closed) {
+					throw lease.error || lease.connection.closed;
+				}
+			} catch (error) {
+				ending = true;
+				if (context && !name) {
+					context.outcome = "rollback";
+				}
+				if (stopped()) {
+					if (did.rolled) {
+						await did.rolled.catch(() => {});
+					}
+				} else if (!lease.connection.closed && !outer()) {
+					// With outer() true, the scope that this savepoint is in has ended it already, and
+					// a ROLLBACK TO would fail, which aborts the transaction
+					try {
+						await control(lease, name ? "rollback to " + identifier(name) : "rollback");
+					} catch (failure) {
+						log.connection.warn(
+							"{rollback} on connection {id} to {target} failed, so the caller gets its error ({reason}) instead of the one that caused the rollback: {original}",
+							{
+								rollback: name ? "ROLLBACK TO SAVEPOINT " + name : "ROLLBACK",
+								id: lease.connection.id,
+								target: target(options, lease.connection.host, lease.connection.port),
+								original: reason(error),
+								reason: reason(failure),
+								error: failure,
+							},
+						);
+						throw failure;
+					}
+				}
+				throw (error instanceof PostgresError && error.code === "25P02" && did.uncaught) || error;
+			}
+
+			if (stopped()) {
+				if (did.rolled) {
+					await did.rolled;
+				}
+				if (context && !name) {
+					context.outcome = "rollback";
+				}
+
+				if (did.after) {
+					throw did.after;
+				}
+
+				return result;
+			}
+
+			if (!name) {
+				ending = true;
+				const done = await control(
+					lease,
+					prepare ? "prepare transaction '" + prepare.replace(/'/g, "''") + "'" : "commit",
+				);
+				if (context) {
+					context.outcome = prepare ? "prepare" : done.command === "COMMIT" ? "commit" : "rollback";
+				}
+
+				if (!prepare && done.command !== "COMMIT") {
+					throw Errors.generic(
+						"TRANSACTION_ROLLED_BACK",
+						"The server rolled back the transaction instead of committing it",
+					);
+				}
+			} else {
+				// A savepoint ends with its callback: what its `sql` sends later would run outside it
+				ending = true;
+			}
+
+			return result;
+
+			function savepoint(label: unknown, callback?: Body) {
+				if (is_template(label)) {
+					return savepoint((sp: any) => sp.apply(sp, arguments));
+				}
+
+				// With one argument, that is the callback, and there is no label; a falsy label is none too
+				const inner = callback === undefined ? (label as Body) : callback,
+					suffix = callback !== undefined && label ? "_" + (label as string) : "";
+				return scope(inner, "s" + savepoints++ + suffix, false, stopped, over);
+			}
+
+			async function nested(first: string | Body, second?: Body) {
+				const [inner, callback] = second ? [first as string, second] : ["", first as Body];
+
+				if (normal(inner) && normal(inner) !== normal(mode)) {
+					throw Errors.generic(
+						"NESTED_TRANSACTION_MODE",
+						"A nested transaction runs in a savepoint, which can not change the transaction mode",
+					);
+				}
+
+				return scope(callback, "s" + savepoints++, true, stopped, over);
+			}
+		}
+	}
+
+	function control(lease: Lease, text: string) {
+		const q = new Query(
+			[text],
+			[],
+			Object.assign((query: Query) => lease.send(query), { options, cancel }),
+			{ simple: true },
+		);
+		return q.execute();
+	}
+
+	async function end(end_options?: { timeout?: number | null }) {
+		await Promise.all([
+			listener.end(),
+			subscriptions ? subscriptions.sql.end({ timeout: 0 }) : null,
+		]);
+		return pool.end(end_options);
+	}
+
+	function close() {
+		return pool.close();
+	}
+}
+
+export default Object.assign(Postgres, {
+	PostgresError,
+	BigInt: {
+		to: 20,
+		from: [20],
+		parse: (x: string) => BigInt(x),
+		serialize: (x: bigint) => x.toString(),
+	},
+});
+
+throw_on_casing_transforms(Postgres);
+
+export { PostgresError };
