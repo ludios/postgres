@@ -46,14 +46,6 @@ export class PostgresError extends Error {
 	}
 }
 
-export const Errors = {
-	connection,
-	postgres,
-	generic,
-	canceled,
-	not_supported,
-};
-
 function connection(code: string, options: Options, host: string | null, port: number) {
 	const address = options.path || host,
 		error = Object.assign(
@@ -97,6 +89,23 @@ function not_supported(x: string) {
 	return error;
 }
 
+export const Errors = {
+	connection,
+	postgres,
+	generic,
+	canceled,
+	not_supported,
+};
+
+function locations() {
+	try {
+		const url = new URL(".", import.meta.url);
+		return url.protocol === "file:" ? [url.href, decodeURIComponent(url.pathname)] : [url.href];
+	} catch {
+		return [];
+	}
+}
+
 const places = locations();
 
 export const ours = (line: string) =>
@@ -108,15 +117,6 @@ export const ours = (line: string) =>
 				.split(":")[0]
 				.includes("/"),
 	);
-
-function locations() {
-	try {
-		const url = new URL(".", import.meta.url);
-		return url.protocol === "file:" ? [url.href, decodeURIComponent(url.pathname)] : [url.href];
-	} catch {
-		return [];
-	}
-}
 
 export function with_origin(error: Error, origin: string | null | undefined) {
 	if (origin) {
