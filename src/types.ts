@@ -528,7 +528,7 @@ export function parse_array(x: string, parse: Parser | null, delimiter = ",") {
  */
 export function serialize_array(
 	xs: unknown[],
-	serialize: Serializer = string,
+	serialize: Serializer,
 	delimiter = ",",
 	undefined_value?: unknown,
 ): string {
