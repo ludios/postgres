@@ -57,32 +57,11 @@ export type RawSocket = net.Socket & {
 	getPeerCertificate?: tls.TLSSocket["getPeerCertificate"];
 };
 
-/**
- * Opens a socket to the server: the application's (`options.socket`), if it gives one.
- * @param track - called with a socket of our own as soon as it exists, before it has connected
- * @returns the socket, wrapped
- */
-export async function open_socket(
-	options: Options,
-	host: string | null,
-	port: number,
-	track: (socket: RawSocket) => void = noop,
-) {
-	const raw = options.socket
-		? await options.socket(options, host, port)
-		: await connect(options, host, port, track);
-
-	return new Socket(raw, host);
-}
-
-export function secure_options(ssl: Options["ssl"]) {
-	return ssl === "require" || ssl === "allow" || ssl === "prefer"
-		? workers
-			? {}
-			: { rejectUnauthorized: false }
-		: typeof ssl === "object"
-			? context(ssl)
-			: {};
+/** @returns whether `a` and `b` have the same keys, with identical values */
+function same(a: object, b: object) {
+	const x = a as Record<string, unknown>,
+		y = b as Record<string, unknown>;
+	return [...Object.keys(x), ...Object.keys(y)].every((k) => x[k] === y[k]);
 }
 
 function context(ssl: tls.ConnectionOptions) {
@@ -98,11 +77,14 @@ function context(ssl: tls.ConnectionOptions) {
 	return { ...values, secureContext: last.secureContext };
 }
 
-/** @returns whether `a` and `b` have the same keys, with identical values */
-function same(a: object, b: object) {
-	const x = a as Record<string, unknown>,
-		y = b as Record<string, unknown>;
-	return [...Object.keys(x), ...Object.keys(y)].every((k) => x[k] === y[k]);
+export function secure_options(ssl: Options["ssl"]) {
+	return ssl === "require" || ssl === "allow" || ssl === "prefer"
+		? workers
+			? {}
+			: { rejectUnauthorized: false }
+		: typeof ssl === "object"
+			? context(ssl)
+			: {};
 }
 
 /**
@@ -354,4 +336,22 @@ export class Socket {
 			secure.once("error", fail);
 		});
 	}
+}
+
+/**
+ * Opens a socket to the server: the application's (`options.socket`), if it gives one.
+ * @param track - called with a socket of our own as soon as it exists, before it has connected
+ * @returns the socket, wrapped
+ */
+export async function open_socket(
+	options: Options,
+	host: string | null,
+	port: number,
+	track: (socket: RawSocket) => void = noop,
+) {
+	const raw = options.socket
+		? await options.socket(options, host, port)
+		: await connect(options, host, port, track);
+
+	return new Socket(raw, host);
 }
