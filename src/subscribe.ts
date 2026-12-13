@@ -51,252 +51,131 @@ function thenable(x: unknown): x is PromiseLike<unknown> {
 	return x !== null && x !== undefined && typeof (x as { then?: unknown }).then === "function";
 }
 
-/**
- * A pool's subscriptions to logical replication: the subscribers of each event, and the pool of one
- * connection that streams the replication to them, which starts a new stream when one ends
- */
-export default class Subscribe {
-	readonly #options: Options;
-	readonly #subscribers = new Map<string, Set<Subscriber>>();
-	readonly #persistent: boolean;
-	readonly #slot: string;
-	// The pid and secret key of the backend that streams the replication. `subscribe`
-	// returns this object to its caller.
-	readonly #state: { pid?: number; secret?: number } = {};
-	readonly #timers: Timers;
-	// The pool's target, as the log lines name it
-	readonly #where: string;
-	/** The promise of the stream's start, or of its restart; null before the first subscribe() */
-	#connection: Promise<unknown> | null = null;
-	/** The stream, while there is one */
-	#current: Stream | null = null;
-	#ended = false;
-	#retries = 0;
-	// How many times in a row the stream restarted to deliver again a transaction that a subscriber
-	// failed (see Stream's #fail()); the backoff of the restarts counts these too, so that a subscriber that
-	// fails the same transaction every time does not restart the stream at once, forever
-	#replays = 0;
-	// The LSN of the latest transaction that a subscriber failed, until it is handled; the replays
-	// end then, not when an earlier transaction, delivered again before it, is handled
-	#poison: bigint | null = null;
-	/** The pool that streams the replication */
-	readonly sql: any;
-	readonly #owner: Owner;
+function max(a: bigint, b: bigint) {
+	return a > b ? a : b;
+}
 
-	/**
-	 * @param postgres - makes a pool from options: the library's default export
-	 * @param options - the options of the pool that the subscriptions belong to
-	 */
-	constructor(postgres: (options: Record<string, any>) => any, options: Options) {
-		this.#options = options;
-		this.#persistent = !!options.slot;
-		this.#slot = options.slot || "postgresjs_" + Math.random().toString(36).slice(2);
-		this.#timers = options.timers;
-		this.#where = target(options);
-		this.sql = postgres({
-			...options,
-			transform: { column: {}, value: {}, row: {} },
-			max: 1,
-			idle_timeout: null,
-			max_lifetime: null,
-			connection: {
-				...options.connection,
-				replication: "database",
-			},
-			onclose: () => {
-				if (this.#current) {
-					this.#current.stop();
-				}
-				this.#current = null;
-				this.#state.pid = this.#state.secret = undefined;
-				if (!this.#ended) {
-					this.#restart();
-				}
-			},
-			no_subscribe: true,
-			role: "replication",
+function Time(x: bigint) {
+	return new Date(Date.UTC(2000, 0, 1) + Number(x / 1000n));
+}
+
+function tuples(
+	x: Buffer,
+	columns: postgres.ColumnInfo[],
+	xi: number,
+	transform: Options["transform"],
+) {
+	let type: number, column: postgres.ColumnInfo, value: unknown;
+
+	const row: Record<string, unknown> = {};
+	for (let i = 0; i < columns.length; i++) {
+		type = x[xi++];
+		column = columns[i];
+		value =
+			type === 110
+				? null
+				: type === 117
+					? undefined
+					: column.parser(x.toString("utf8", xi + 4, (xi += 4 + x.readUInt32BE(xi))));
+
+		// The transform gets the replication's column record, not a query's Column, which it is declared for
+		value = transform.value.from
+			? transform.value.from(value, column as unknown as postgres.Column<string>)
+			: value;
+		if (column.name === "__proto__") {
+			own(row, column.name, value);
+		} else {
+			row[column.name] = value;
+		}
+	}
+
+	return { i: xi, row: transform.row.from ? transform.row.from(row) : row };
+}
+
+function parse(
+	x: Buffer,
+	relations: Record<number, postgres.RelationInfo>,
+	parsers: Options["parsers"],
+	message: Message,
+	transform: Options["transform"],
+) {
+	const type = x[0];
+	if (type === 82) {
+		let i = 1;
+		const r: postgres.RelationInfo = (relations[x.readUInt32BE(i)] = {
+			schema: x.toString("utf8", (i += 4), (i = x.indexOf(0, i))) || "pg_catalog",
+			table: x.toString("utf8", i + 1, (i = x.indexOf(0, i + 1))),
+			columns: Array(x.readUInt16BE((i += 2))),
+			keys: [],
 		});
-		const sql = this.sql,
-			end = sql.end,
-			close = sql.close;
-		this.sql.end = async () => {
-			this.#ended = true;
-			if (this.#current) {
-				await this.#current.finish();
-			}
-			return end();
-		};
-		this.sql.close = async () => {
-			if (this.#current) {
-				await this.#current.finish();
-			}
-			return close();
-		};
-		this.#owner = {
-			subscribers: this.#subscribers,
-			persistent: this.#persistent,
-			slot: this.#slot,
-			where: this.#where,
-			timers: this.#timers,
-			// Read at each message, as the application may replace it
-			get parsers() {
-				return sql.options.parsers;
-			},
-			transform: options.transform,
-			handled: (lsn) => {
-				if (this.#poison === null || lsn >= this.#poison) {
-					this.#replays = 0;
-					this.#poison = null;
-				}
-			},
-			failed: (lsn) => {
-				this.#replays++;
-				if (lsn !== null && (this.#poison === null || lsn > this.#poison)) {
-					this.#poison = lsn;
-				}
-			},
-			close,
-		};
-	}
+		i += 2;
 
-	async #init() {
-		if (!this.#options.publications) {
-			throw new Error("Missing publication names");
+		let column_index = 0,
+			column: postgres.ColumnInfo;
+
+		while (i < x.length) {
+			column = r.columns[column_index++] = {
+				key: x[i++],
+				name: transform.column.from
+					? transform.column.from(x.toString("utf8", i, (i = x.indexOf(0, i))))
+					: x.toString("utf8", i, (i = x.indexOf(0, i))),
+				type: x.readUInt32BE((i += 1)),
+				parser: parsers[x.readUInt32BE(i)],
+				atttypmod: x.readUInt32BE((i += 4)),
+			};
+
+			if (column.key) {
+				r.keys.push(column);
+			}
+			i += 4;
+		}
+	} else if (type === 66) {
+		message.begin({
+			lsn: x.readBigUInt64BE(1),
+			time: Time(x.readBigInt64BE(9)),
+			xid: x.readUInt32BE(17),
+		});
+	} else if (type === 67) {
+		message.commit({ lsn: x.readBigUInt64BE(2), end: x.readBigUInt64BE(10) });
+	} else if (type === 73) {
+		const relation = relations[x.readUInt32BE(1)];
+		message.change(tuples(x, relation.columns, 8, transform).row, {
+			command: "insert",
+			relation,
+		});
+	} else if (type === 68) {
+		let i = 1;
+		const relation = relations[x.readUInt32BE(i)];
+		i += 4;
+		const key = x[i] === 75;
+		message.change(
+			key || x[i] === 79 ? tuples(x, relation.columns, (i += 3), transform).row : null,
+			{ command: "delete", relation, key },
+		);
+	} else if (type === 85) {
+		let i = 1;
+		const relation = relations[x.readUInt32BE(i)];
+		i += 4;
+		const key = x[i] === 75;
+		const xs = key || x[i] === 79 ? tuples(x, relation.columns, (i += 3), transform) : null;
+
+		if (xs) {
+			i = xs.i;
 		}
 
-		await this.sql
-			.unsafe(
-				`CREATE_REPLICATION_SLOT ${this.#slot}${this.#persistent ? "" : " TEMPORARY"} LOGICAL pgoutput NOEXPORT_SNAPSHOT`,
-			)
-			.then(
-				() => {
-					log_at(
-						log.subscribe,
-						this.#persistent ? "info" : "debug",
-						this.#persistent
-							? "created replication slot {slot} on {target}"
-							: "created temporary replication slot {slot} on {target}",
-						{ slot: this.#slot, target: this.#where },
-					);
-				},
-				(error: Failure) => {
-					if (!this.#persistent || error.code !== "42710") {
-						throw error;
-					}
-					log.subscribe.debug("using existing replication slot {slot} on {target}", {
-						slot: this.#slot,
-						target: this.#where,
-					});
-				},
-			);
-
-		const query = this.sql.unsafe(
-			`START_REPLICATION SLOT ${this.#slot} LOGICAL 0/0 (proto_version '1', publication_names '${this.#options.publications}')`,
-		);
-		query.catch(noop);
-		const stream = await query.writable();
-		this.#current = new Stream(stream, this.#owner);
-		this.#state.pid = query.state && query.state.pid;
-		this.#state.secret = query.state && query.state.secret;
-		log.subscribe.info(
-			"replication stream started from slot {slot} on {target} for publications {publications} (backend pid {pid})",
-			{
-				slot: this.#slot,
-				target: this.#where,
-				publications: this.#options.publications,
-				pid: this.#state.pid,
-			},
-		);
-		return this.#current;
-	}
-
-	#restart() {
-		// At once the first time; then, after a failed restart or for a replay, with an exponential
-		// backoff of at most 10 s
-		const delay =
-			this.#retries === 0 && this.#replays === 0
-				? 0
-				: Math.min(100 * 2 ** (this.#retries + this.#replays), 10000);
-		this.#retries++;
-		log.subscribe.warn(
-			"restarting replication from slot {slot} on {target} in {delay} ms (attempt {retries}" +
-				(this.#replays ? ", replay {replays} of a transaction that a subscriber failed)" : ")") +
-				(this.#persistent
-					? ""
-					: "; the temporary slot was dropped with its connection, so changes committed before the new one exists are not delivered"),
-			{
-				slot: this.#slot,
-				target: this.#where,
-				delay,
-				retries: this.#retries,
-				replays: this.#replays,
-			},
-		);
-		this.#connection = new Promise<void>((r) => this.#timers.setTimeout(r, delay))
-			.then(() => (this.#ended ? null : this.#init()))
-			.then(
-				(x) => {
-					this.#retries = 0;
-					if (!this.#ended) {
-						this.#subscribers.forEach((event) => event.forEach(({ onsubscribe }) => onsubscribe()));
-					}
-					return x;
-				},
-				(error: Error) => {
-					report(
-						this.#subscribers,
-						error,
-						"replication from slot {slot} on {target} failed",
-						"",
-						"warning",
-						{
-							slot: this.#slot,
-							target: this.#where,
-						},
-					);
-					if (!this.#ended) {
-						this.#restart();
-					}
-				},
-			);
-		this.#connection.catch(noop);
-	}
-
-	async subscribe(
-		event: string,
-		fn: Subscriber["fn"],
-		onsubscribe: () => void = noop,
-		onerror?: Subscriber["onerror"],
-	) {
-		event = parse_event(event);
-
-		if (!this.#connection) {
-			this.#connection = this.#init();
+		const { row } = tuples(x, relation.columns, i + 3, transform);
+		message.change(row, { command: "update", relation, key, old: xs && xs.row });
+	} else if (type === 84) {
+		const count = x.readUInt32BE(1),
+			flags = x[5];
+		for (let i = 0; i < count; i++) {
+			message.change(null, {
+				command: "truncate",
+				relation: relations[x.readUInt32BE(6 + i * 4)],
+				cascade: (flags & 1) === 1,
+				restartIdentity: (flags & 2) === 2,
+			});
 		}
-
-		const subscriber = { fn, onsubscribe, onerror },
-			fns = this.#subscribers.get(event) ?? new Set<Subscriber>();
-		fns.add(subscriber);
-		this.#subscribers.set(event, fns);
-
-		const unsubscribe = () => {
-			fns.delete(subscriber);
-			if (fns.size === 0) {
-				this.#subscribers.delete(event);
-			}
-		};
-
-		return this.#connection.then(
-			() => {
-				onsubscribe();
-				return { unsubscribe, state: this.#state, sql: this.sql };
-			},
-			(error: Error) => {
-				unsubscribe();
-				this.#connection = null;
-				throw error;
-			},
-		);
 	}
 }
 
@@ -353,6 +232,14 @@ type Owner = {
 	failed(lsn: bigint | null): void;
 	/** Closes the connection of the stream, after which the Subscribe starts a new stream */
 	close(): unknown;
+};
+
+/** The transaction that the replication messages are part of, from its Begin to its Commit */
+type Transaction = {
+	lsn: bigint;
+	/** When it committed */
+	time: Date;
+	xid: number;
 };
 
 /**
@@ -653,142 +540,6 @@ class Stream {
 	}
 }
 
-/** The transaction that the replication messages are part of, from its Begin to its Commit */
-type Transaction = {
-	lsn: bigint;
-	/** When it committed */
-	time: Date;
-	xid: number;
-};
-
-function max(a: bigint, b: bigint) {
-	return a > b ? a : b;
-}
-
-function Time(x: bigint) {
-	return new Date(Date.UTC(2000, 0, 1) + Number(x / 1000n));
-}
-
-function parse(
-	x: Buffer,
-	relations: Record<number, postgres.RelationInfo>,
-	parsers: Options["parsers"],
-	message: Message,
-	transform: Options["transform"],
-) {
-	const type = x[0];
-	if (type === 82) {
-		let i = 1;
-		const r: postgres.RelationInfo = (relations[x.readUInt32BE(i)] = {
-			schema: x.toString("utf8", (i += 4), (i = x.indexOf(0, i))) || "pg_catalog",
-			table: x.toString("utf8", i + 1, (i = x.indexOf(0, i + 1))),
-			columns: Array(x.readUInt16BE((i += 2))),
-			keys: [],
-		});
-		i += 2;
-
-		let column_index = 0,
-			column: postgres.ColumnInfo;
-
-		while (i < x.length) {
-			column = r.columns[column_index++] = {
-				key: x[i++],
-				name: transform.column.from
-					? transform.column.from(x.toString("utf8", i, (i = x.indexOf(0, i))))
-					: x.toString("utf8", i, (i = x.indexOf(0, i))),
-				type: x.readUInt32BE((i += 1)),
-				parser: parsers[x.readUInt32BE(i)],
-				atttypmod: x.readUInt32BE((i += 4)),
-			};
-
-			if (column.key) {
-				r.keys.push(column);
-			}
-			i += 4;
-		}
-	} else if (type === 66) {
-		message.begin({
-			lsn: x.readBigUInt64BE(1),
-			time: Time(x.readBigInt64BE(9)),
-			xid: x.readUInt32BE(17),
-		});
-	} else if (type === 67) {
-		message.commit({ lsn: x.readBigUInt64BE(2), end: x.readBigUInt64BE(10) });
-	} else if (type === 73) {
-		const relation = relations[x.readUInt32BE(1)];
-		message.change(tuples(x, relation.columns, 8, transform).row, {
-			command: "insert",
-			relation,
-		});
-	} else if (type === 68) {
-		let i = 1;
-		const relation = relations[x.readUInt32BE(i)];
-		i += 4;
-		const key = x[i] === 75;
-		message.change(
-			key || x[i] === 79 ? tuples(x, relation.columns, (i += 3), transform).row : null,
-			{ command: "delete", relation, key },
-		);
-	} else if (type === 85) {
-		let i = 1;
-		const relation = relations[x.readUInt32BE(i)];
-		i += 4;
-		const key = x[i] === 75;
-		const xs = key || x[i] === 79 ? tuples(x, relation.columns, (i += 3), transform) : null;
-
-		if (xs) {
-			i = xs.i;
-		}
-
-		const { row } = tuples(x, relation.columns, i + 3, transform);
-		message.change(row, { command: "update", relation, key, old: xs && xs.row });
-	} else if (type === 84) {
-		const count = x.readUInt32BE(1),
-			flags = x[5];
-		for (let i = 0; i < count; i++) {
-			message.change(null, {
-				command: "truncate",
-				relation: relations[x.readUInt32BE(6 + i * 4)],
-				cascade: (flags & 1) === 1,
-				restartIdentity: (flags & 2) === 2,
-			});
-		}
-	}
-}
-
-function tuples(
-	x: Buffer,
-	columns: postgres.ColumnInfo[],
-	xi: number,
-	transform: Options["transform"],
-) {
-	let type: number, column: postgres.ColumnInfo, value: unknown;
-
-	const row: Record<string, unknown> = {};
-	for (let i = 0; i < columns.length; i++) {
-		type = x[xi++];
-		column = columns[i];
-		value =
-			type === 110
-				? null
-				: type === 117
-					? undefined
-					: column.parser(x.toString("utf8", xi + 4, (xi += 4 + x.readUInt32BE(xi))));
-
-		// The transform gets the replication's column record, not a query's Column, which it is declared for
-		value = transform.value.from
-			? transform.value.from(value, column as unknown as postgres.Column<string>)
-			: value;
-		if (column.name === "__proto__") {
-			own(row, column.name, value);
-		} else {
-			row[column.name] = value;
-		}
-	}
-
-	return { i: xi, row: transform.row.from ? transform.row.from(row) : row };
-}
-
 /**
  * @param x - a pattern of sql.subscribe(): `operation:schema.table=primary_key`, each part optional
  * @returns the pattern as the events are keyed: the operation in lower case, or `*`; then `:`, the
@@ -806,4 +557,253 @@ export function parse_event(x: string) {
 		(path ? ":" + (path.indexOf(".") === -1 ? "public." + path : path) : "") +
 		(key ? "=" + key : "")
 	);
+}
+
+/**
+ * A pool's subscriptions to logical replication: the subscribers of each event, and the pool of one
+ * connection that streams the replication to them, which starts a new stream when one ends
+ */
+export default class Subscribe {
+	readonly #options: Options;
+	readonly #subscribers = new Map<string, Set<Subscriber>>();
+	readonly #persistent: boolean;
+	readonly #slot: string;
+	// The pid and secret key of the backend that streams the replication. `subscribe`
+	// returns this object to its caller.
+	readonly #state: { pid?: number; secret?: number } = {};
+	readonly #timers: Timers;
+	// The pool's target, as the log lines name it
+	readonly #where: string;
+	/** The promise of the stream's start, or of its restart; null before the first subscribe() */
+	#connection: Promise<unknown> | null = null;
+	/** The stream, while there is one */
+	#current: Stream | null = null;
+	#ended = false;
+	#retries = 0;
+	// How many times in a row the stream restarted to deliver again a transaction that a subscriber
+	// failed (see Stream's #fail()); the backoff of the restarts counts these too, so that a subscriber that
+	// fails the same transaction every time does not restart the stream at once, forever
+	#replays = 0;
+	// The LSN of the latest transaction that a subscriber failed, until it is handled; the replays
+	// end then, not when an earlier transaction, delivered again before it, is handled
+	#poison: bigint | null = null;
+	/** The pool that streams the replication */
+	readonly sql: any;
+	readonly #owner: Owner;
+
+	/**
+	 * @param postgres - makes a pool from options: the library's default export
+	 * @param options - the options of the pool that the subscriptions belong to
+	 */
+	constructor(postgres: (options: Record<string, any>) => any, options: Options) {
+		this.#options = options;
+		this.#persistent = !!options.slot;
+		this.#slot = options.slot || "postgresjs_" + Math.random().toString(36).slice(2);
+		this.#timers = options.timers;
+		this.#where = target(options);
+		this.sql = postgres({
+			...options,
+			transform: { column: {}, value: {}, row: {} },
+			max: 1,
+			idle_timeout: null,
+			max_lifetime: null,
+			connection: {
+				...options.connection,
+				replication: "database",
+			},
+			onclose: () => {
+				if (this.#current) {
+					this.#current.stop();
+				}
+				this.#current = null;
+				this.#state.pid = this.#state.secret = undefined;
+				if (!this.#ended) {
+					this.#restart();
+				}
+			},
+			no_subscribe: true,
+			role: "replication",
+		});
+		const sql = this.sql,
+			end = sql.end,
+			close = sql.close;
+		this.sql.end = async () => {
+			this.#ended = true;
+			if (this.#current) {
+				await this.#current.finish();
+			}
+			return end();
+		};
+		this.sql.close = async () => {
+			if (this.#current) {
+				await this.#current.finish();
+			}
+			return close();
+		};
+		this.#owner = {
+			subscribers: this.#subscribers,
+			persistent: this.#persistent,
+			slot: this.#slot,
+			where: this.#where,
+			timers: this.#timers,
+			// Read at each message, as the application may replace it
+			get parsers() {
+				return sql.options.parsers;
+			},
+			transform: options.transform,
+			handled: (lsn) => {
+				if (this.#poison === null || lsn >= this.#poison) {
+					this.#replays = 0;
+					this.#poison = null;
+				}
+			},
+			failed: (lsn) => {
+				this.#replays++;
+				if (lsn !== null && (this.#poison === null || lsn > this.#poison)) {
+					this.#poison = lsn;
+				}
+			},
+			close,
+		};
+	}
+
+	async #init() {
+		if (!this.#options.publications) {
+			throw new Error("Missing publication names");
+		}
+
+		await this.sql
+			.unsafe(
+				`CREATE_REPLICATION_SLOT ${this.#slot}${this.#persistent ? "" : " TEMPORARY"} LOGICAL pgoutput NOEXPORT_SNAPSHOT`,
+			)
+			.then(
+				() => {
+					log_at(
+						log.subscribe,
+						this.#persistent ? "info" : "debug",
+						this.#persistent
+							? "created replication slot {slot} on {target}"
+							: "created temporary replication slot {slot} on {target}",
+						{ slot: this.#slot, target: this.#where },
+					);
+				},
+				(error: Failure) => {
+					if (!this.#persistent || error.code !== "42710") {
+						throw error;
+					}
+					log.subscribe.debug("using existing replication slot {slot} on {target}", {
+						slot: this.#slot,
+						target: this.#where,
+					});
+				},
+			);
+
+		const query = this.sql.unsafe(
+			`START_REPLICATION SLOT ${this.#slot} LOGICAL 0/0 (proto_version '1', publication_names '${this.#options.publications}')`,
+		);
+		query.catch(noop);
+		const stream = await query.writable();
+		this.#current = new Stream(stream, this.#owner);
+		this.#state.pid = query.state && query.state.pid;
+		this.#state.secret = query.state && query.state.secret;
+		log.subscribe.info(
+			"replication stream started from slot {slot} on {target} for publications {publications} (backend pid {pid})",
+			{
+				slot: this.#slot,
+				target: this.#where,
+				publications: this.#options.publications,
+				pid: this.#state.pid,
+			},
+		);
+		return this.#current;
+	}
+
+	#restart() {
+		// At once the first time; then, after a failed restart or for a replay, with an exponential
+		// backoff of at most 10 s
+		const delay =
+			this.#retries === 0 && this.#replays === 0
+				? 0
+				: Math.min(100 * 2 ** (this.#retries + this.#replays), 10000);
+		this.#retries++;
+		log.subscribe.warn(
+			"restarting replication from slot {slot} on {target} in {delay} ms (attempt {retries}" +
+				(this.#replays ? ", replay {replays} of a transaction that a subscriber failed)" : ")") +
+				(this.#persistent
+					? ""
+					: "; the temporary slot was dropped with its connection, so changes committed before the new one exists are not delivered"),
+			{
+				slot: this.#slot,
+				target: this.#where,
+				delay,
+				retries: this.#retries,
+				replays: this.#replays,
+			},
+		);
+		this.#connection = new Promise<void>((r) => this.#timers.setTimeout(r, delay))
+			.then(() => (this.#ended ? null : this.#init()))
+			.then(
+				(x) => {
+					this.#retries = 0;
+					if (!this.#ended) {
+						this.#subscribers.forEach((event) => event.forEach(({ onsubscribe }) => onsubscribe()));
+					}
+					return x;
+				},
+				(error: Error) => {
+					report(
+						this.#subscribers,
+						error,
+						"replication from slot {slot} on {target} failed",
+						"",
+						"warning",
+						{
+							slot: this.#slot,
+							target: this.#where,
+						},
+					);
+					if (!this.#ended) {
+						this.#restart();
+					}
+				},
+			);
+		this.#connection.catch(noop);
+	}
+
+	async subscribe(
+		event: string,
+		fn: Subscriber["fn"],
+		onsubscribe: () => void = noop,
+		onerror?: Subscriber["onerror"],
+	) {
+		event = parse_event(event);
+
+		if (!this.#connection) {
+			this.#connection = this.#init();
+		}
+
+		const subscriber = { fn, onsubscribe, onerror },
+			fns = this.#subscribers.get(event) ?? new Set<Subscriber>();
+		fns.add(subscriber);
+		this.#subscribers.set(event, fns);
+
+		const unsubscribe = () => {
+			fns.delete(subscriber);
+			if (fns.size === 0) {
+				this.#subscribers.delete(event);
+			}
+		};
+
+		return this.#connection.then(
+			() => {
+				onsubscribe();
+				return { unsubscribe, state: this.#state, sql: this.sql };
+			},
+			(error: Error) => {
+				unsubscribe();
+				this.#connection = null;
+				throw error;
+			},
+		);
+	}
 }
