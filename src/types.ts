@@ -39,9 +39,65 @@ function serialize_date(x: Date | number) {
 	return Number.isNaN(date.getTime()) ? String(x) : date.toISOString();
 }
 
+export class Parameter {
+	declare value: any;
+	/** The type's OID, or its name until the name is resolved. */
+	declare type: number | string;
+
+	constructor(value: any, type: number | string) {
+		this.value = value;
+		this.type = type;
+	}
+}
+
+/**
+ * Serializes array `xs` as a PostgreSQL array literal.
+ * @param serialize serializes one element; a result that is not a string is converted as
+ *   `"" + result` converts it (valueOf() before toString())
+ * @param delimiter the element type's `typdelim`
+ * @param undefined_value what stands in for an undefined element; if it is undefined too, an
+ *   undefined element throws UNDEFINED_VALUE
+ */
+export function serialize_array(
+	xs: unknown[],
+	serialize: Serializer,
+	delimiter = ",",
+	undefined_value?: unknown,
+): string {
+	return (
+		"{" +
+		xs
+			.map((element) => {
+				const typed = element instanceof Parameter;
+				let x = typed ? element.value : element;
+				if (x === undefined) {
+					x = undefined_value;
+				}
+				if (x === undefined) {
+					throw Errors.generic("UNDEFINED_VALUE", "Undefined values are not allowed");
+				}
+				if (Array.isArray(x) && !typed) {
+					return serialize_array(x, serialize, delimiter, undefined_value);
+				}
+				if (x === null) {
+					return "NULL";
+				}
+				// oxlint-disable-next-line typescript/no-base-to-string -- see the docstring: the serializer returns unknown
+				const text = "" + serialize(x);
+				return '"' + text.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+			})
+			.join(delimiter) +
+		"}"
+	);
+}
+
 const number = (x: string) => +x,
 	bool = (x: string) => x === "t",
 	json = (x: string) => JSON.parse(x),
+	literal = (x: unknown) =>
+		x !== null &&
+		typeof x === "object" &&
+		(Object.getPrototypeOf(x) === Object.prototype || Object.getPrototypeOf(x) === null),
 	// The default serializer; `x` may be anything
 	string = (x: any): string =>
 		x instanceof Date
@@ -50,11 +106,7 @@ const number = (x: string) => +x,
 				? serialize_array(x, string)
 				: literal(x)
 					? JSON.stringify(x)
-					: "" + x,
-	literal = (x: unknown) =>
-		x !== null &&
-		typeof x === "object" &&
-		(Object.getPrototypeOf(x) === Object.prototype || Object.getPrototypeOf(x) === null);
+					: "" + x;
 
 const arrays: Record<number, number> = {
 	16: 1000,
@@ -450,17 +502,6 @@ const shaped_types = {
 const identity: Parser = (x) => x;
 identity.identity = true;
 
-export class Parameter {
-	declare value: any;
-	/** The type's OID, or its name until the name is resolved. */
-	declare type: number | string;
-
-	constructor(value: any, type: number | string) {
-		this.value = value;
-		this.type = type;
-	}
-}
-
 /**
  * @param x - a parameter's value
  * @returns the oid of the type that `x` is sent as, or 0 to leave the type to the server; for a
@@ -516,47 +557,6 @@ export function parse_array(x: string, parse: Parser | null, delimiter = ",") {
 		i++;
 		return xs;
 	}
-}
-
-/**
- * Serializes array `xs` as a PostgreSQL array literal.
- * @param serialize serializes one element; a result that is not a string is converted as
- *   `"" + result` converts it (valueOf() before toString())
- * @param delimiter the element type's `typdelim`
- * @param undefined_value what stands in for an undefined element; if it is undefined too, an
- *   undefined element throws UNDEFINED_VALUE
- */
-export function serialize_array(
-	xs: unknown[],
-	serialize: Serializer,
-	delimiter = ",",
-	undefined_value?: unknown,
-): string {
-	return (
-		"{" +
-		xs
-			.map((element) => {
-				const typed = element instanceof Parameter;
-				let x = typed ? element.value : element;
-				if (x === undefined) {
-					x = undefined_value;
-				}
-				if (x === undefined) {
-					throw Errors.generic("UNDEFINED_VALUE", "Undefined values are not allowed");
-				}
-				if (Array.isArray(x) && !typed) {
-					return serialize_array(x, serialize, delimiter, undefined_value);
-				}
-				if (x === null) {
-					return "NULL";
-				}
-				// oxlint-disable-next-line typescript/no-base-to-string -- see the docstring: the serializer returns unknown
-				const text = "" + serialize(x);
-				return '"' + text.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
-			})
-			.join(delimiter) +
-		"}"
-	);
 }
 
 /**
