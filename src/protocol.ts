@@ -158,8 +158,6 @@ export class Writer {
 /** A parameter's value as sent: text, bytes, or null */
 export type Value = string | Uint8Array | null | undefined;
 
-const scratch = new Writer(1024);
-
 const S = 83,
 	H = 72,
 	X = 88,
@@ -193,37 +191,14 @@ export const execute = (w: Writer, portal: string, rows = 0) =>
 export const cancel = (w: Writer, pid: number, secret: number) =>
 	w.untyped().i32(80877102).i32(pid).i32(secret).end_untyped();
 
-export const Sync = one(sync);
-export const Flush = one(flush);
-export const Terminate = one(terminate);
-export const CopyDone = one(copy_done);
-export const SSLRequest = one(ssl_request);
-export const Query = one(query);
-export const Password = one(password);
-export const SASLResponse = one(sasl_response);
-export const CopyData = one(copy_data);
-export const CopyFail = one(copy_fail);
-export const Describe = one(describe);
-export const Close = one(close);
-export const Execute = one(execute);
-export const Cancel = one(cancel);
-export const Startup = one(startup);
-export const SASL = one(sasl);
-export const Parse = one(parse);
-export const Bind = one(bind);
-export const Run = one(run);
+function unbroken(k: string, x: string) {
+	if (x.indexOf("\0") !== -1) {
+		throw Object.assign(new Error("The connection parameter " + k + " contains a NUL character"), {
+			code: "NUL_CHARACTER",
+		});
+	}
 
-/** @returns a function that writes `fn`'s message with the arguments it is given, and takes it as a Buffer */
-function one<A extends unknown[]>(fn: (w: Writer, ...xs: A) => unknown) {
-	return (...xs: A) => {
-		try {
-			fn(scratch, ...xs);
-		} catch (thrown) {
-			scratch.truncate(0);
-			throw thrown;
-		}
-		return scratch.take();
-	};
+	return x;
 }
 
 export function startup(
@@ -238,16 +213,6 @@ export function startup(
 	}
 
 	return w.u8(0).end_untyped();
-}
-
-function unbroken(k: string, x: string) {
-	if (x.indexOf("\0") !== -1) {
-		throw Object.assign(new Error("The connection parameter " + k + " contains a NUL character"), {
-			code: "NUL_CHARACTER",
-		});
-	}
-
-	return x;
 }
 
 export function sasl(w: Writer, mechanism: string, initial: string | Uint8Array) {
@@ -302,6 +267,41 @@ export function run(
 	execute(w, portal, rows);
 	return flushing ? flush(w) : sync(w);
 }
+
+const scratch = new Writer(1024);
+
+/** @returns a function that writes `fn`'s message with the arguments it is given, and takes it as a Buffer */
+function one<A extends unknown[]>(fn: (w: Writer, ...xs: A) => unknown) {
+	return (...xs: A) => {
+		try {
+			fn(scratch, ...xs);
+		} catch (thrown) {
+			scratch.truncate(0);
+			throw thrown;
+		}
+		return scratch.take();
+	};
+}
+
+export const Sync = one(sync);
+export const Flush = one(flush);
+export const Terminate = one(terminate);
+export const CopyDone = one(copy_done);
+export const SSLRequest = one(ssl_request);
+export const Query = one(query);
+export const Password = one(password);
+export const SASLResponse = one(sasl_response);
+export const CopyData = one(copy_data);
+export const CopyFail = one(copy_fail);
+export const Describe = one(describe);
+export const Close = one(close);
+export const Execute = one(execute);
+export const Cancel = one(cancel);
+export const Startup = one(startup);
+export const SASL = one(sasl);
+export const Parse = one(parse);
+export const Bind = one(bind);
+export const Run = one(run);
 
 const largest = 0x40000000;
 
