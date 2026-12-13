@@ -80,10 +80,6 @@ type Outage = {
 	rejected: number;
 };
 
-const begins = /\bbegin\b/i,
-	starts = /\bstart\b/gi,
-	transaction = /^transaction\b/i;
-
 /** A Connection, with the fields that the pool keeps on it, all of which `opened` sets */
 type Pooled = Connection & {
 	/** The index of the host (in `options.host`) that the connection went to. */
@@ -219,6 +215,312 @@ type Named = Statement & { key: string };
  */
 export function backoff_seconds(backoff: Options["backoff"], retries: number) {
 	return typeof backoff === "function" ? backoff(retries) : Number(backoff);
+}
+
+const begins = /\bbegin\b/i,
+	starts = /\bstart\b/gi,
+	transaction = /^transaction\b/i;
+
+function opens(text: string) {
+	if (begins.test(text)) {
+		return true;
+	}
+
+	starts.lastIndex = 0;
+	let match: RegExpExecArray | null;
+	while ((match = starts.exec(text))) {
+		const from = match.index + 5;
+		let i = from;
+		while (true) {
+			while (i < text.length && /\s/.test(text[i])) {
+				i++;
+			}
+
+			if (text[i] !== "/" || text[i + 1] !== "*") {
+				break;
+			}
+
+			const end = text.indexOf("*/", i + 2);
+			if (end === -1) {
+				return false;
+			}
+
+			i = end + 2;
+		}
+
+		if (i > from && transaction.test(text.slice(i, i + 12))) {
+			return true;
+		}
+
+		starts.lastIndex = Math.max(starts.lastIndex, i);
+	}
+
+	return false;
+}
+
+function alone(x: Known | Statement) {
+	return x.alone === undefined ? (x.alone = opens(x.text)) : x.alone;
+}
+
+/**
+ * A cancel request for a query with another written behind it isn't sent, since the request could
+ * cancel that one instead (see stop() in connection.ts). So a query that may be canceled runs alone:
+ * the pool gives it a connection with nothing in flight (see plain()), and the connection writes
+ * nothing behind it until it has finished. On a lease, the connection also waits for what is in
+ * flight to end before it writes the query (see release() in connection.ts).
+ *
+ * @param q - a query, whose `cost` is set if the scheduler is on
+ * @returns whether `q` has a signal (see Query.signal()), unless the scheduler's estimate of its
+ *   statement is under `slow` milliseconds: such a statement is pipelined as usual, and a cancel of
+ *   it is refused if another query was written behind it
+ */
+function lonely(q: Query) {
+	return q.aborts !== null && !(q.cost && q.cost.est !== undefined && q.cost.est < slow);
+}
+
+/** @returns whether `job` is a query that may be pipelined behind other queries on a connection */
+function plain(job: Job | undefined): job is Waiting & QueryJob {
+	return job !== undefined && job.kind === "query" && !job.exclusive && !lonely(job.q);
+}
+
+/**
+ * @returns whether `job` may go on a connection that has queries in flight: it is not a lease, not
+ *   exclusive, and not a query that must run alone (see lonely())
+ */
+function pipelined(job: Job) {
+	return job.kind === "describe" || plain(job);
+}
+
+function usable(c: Pooled) {
+	return (
+		!c.closed && !c.closing && !c.lease && !c.releasing && !c.retiring && !c.exclusive && !c.loading
+	);
+}
+
+/**
+ * @returns whether `error`, which failed a query, is the server's answer to it, and not the end of
+ * its session: a FATAL or PANIC error is the latter, as when the backend was terminated (57P01)
+ */
+function answered(error: unknown) {
+	return error instanceof PostgresError && error.severity !== "FATAL" && error.severity !== "PANIC";
+}
+
+function ended(lease: Lease) {
+	return Errors.generic("UNSAFE_TRANSACTION", "The " + lease.kind + " has ended");
+}
+
+/** How a Queue emptied: by shift() (an element was handed out), by take(), or by remove() */
+export type Emptied = "served" | "taken" | "removed";
+
+/**
+ * A FIFO queue of T, whose shift() is O(1). An element is never undefined, which marks an emptied
+ * slot.
+ */
+export class Queue<T extends {}> {
+	readonly #onempty: (how: Emptied) => void;
+	// Shifted slots are cleared, so that the queue does not keep what it gave out
+	#xs: (T | undefined)[] = [];
+	#head = 0;
+
+	/** @param onempty - called whenever shift(), take() or remove() empties the queue, with which of them did */
+	constructor(onempty: (how: Emptied) => void = () => {}) {
+		this.#onempty = onempty;
+	}
+
+	get length() {
+		return this.#xs.length - this.#head;
+	}
+
+	push(x: T) {
+		this.#xs.push(x);
+	}
+
+	/** @returns the first element, or undefined if the queue is empty */
+	peek() {
+		return this.#xs[this.#head];
+	}
+
+	/** @returns the first element, which the queue drops; throws if the queue is empty */
+	shift() {
+		const x = this.#xs[this.#head];
+		if (x === undefined) {
+			throw new Error("Bug: shift() of an empty Queue");
+		}
+		this.#xs[this.#head++] = undefined;
+		if (this.#head === this.#xs.length) {
+			this.#xs = [];
+			this.#head = 0;
+			this.#onempty("served");
+		} else if (this.#head > 1024 && this.#head * 2 > this.#xs.length) {
+			this.#xs = this.#xs.slice(this.#head);
+			this.#head = 0;
+		}
+		return x;
+	}
+
+	/** @returns every element, in order; the queue drops them all */
+	take() {
+		const all = this.#xs.slice(this.#head).filter((x): x is T => x !== undefined);
+		this.#xs = [];
+		this.#head = 0;
+		if (all.length) {
+			this.#onempty("taken");
+		}
+		return all;
+	}
+
+	/**
+	 * Drops the first element that `fn` returns true for.
+	 * @returns whether there was one
+	 */
+	remove(fn: (x: T) => boolean) {
+		for (let i = this.#head; i < this.#xs.length; i++) {
+			const x = this.#xs[i];
+			if (x !== undefined && fn(x)) {
+				this.#xs.splice(i, 1);
+				if (this.#head === this.#xs.length) {
+					this.#xs = [];
+					this.#head = 0;
+					this.#onempty("removed");
+				}
+				return true;
+			}
+		}
+		return false;
+	}
+}
+
+const limit = 2000;
+
+/** A pool's statements: the cache of its prepared statements, and what its scheduler knows of each text */
+class Statements {
+	readonly #scheduler: boolean;
+	readonly #prefix = Math.random().toString(36).slice(2, 10);
+	readonly #map = new Map<string, Named>();
+	readonly #templates = new WeakMap<TemplateStringsArray | string[], Map<string, Statement>>();
+	#counter = 1;
+	#clock = 0;
+	readonly #texts = new Map<string, Known>();
+
+	/**
+	 * @param scheduler - whether the pool's scheduler is on, so that an unnamed statement has the
+	 *   cost of its text
+	 */
+	constructor(scheduler: boolean) {
+		this.#scheduler = scheduler;
+	}
+
+	/**
+	 * @returns what the scheduler knows of `text`: one record for each text, which this makes if
+	 *   there is none
+	 */
+	known(text: string) {
+		let x = this.#texts.get(text);
+		if (x) {
+			return x;
+		}
+
+		this.#texts.set(text, (x = { text, est: undefined, alone: undefined }));
+		if (this.#texts.size > limit) {
+			for (const oldest of this.#texts.keys()) {
+				this.#texts.delete(oldest);
+				break;
+			}
+		}
+		return x;
+	}
+
+	#unnamed(text: string): Statement {
+		return {
+			key: null,
+			live: false,
+			name: "",
+			text,
+			ends: undefined,
+			shape: undefined,
+			version: 0,
+			used: 0,
+			cost: this.#scheduler ? this.known(text) : null,
+		};
+	}
+
+	#evict() {
+		let oldest: Named | undefined;
+		for (const x of this.#map.values()) {
+			if (oldest === undefined || x.used < oldest.used) {
+				oldest = x;
+			}
+		}
+		if (oldest !== undefined) {
+			oldest.live = false;
+			this.#map.delete(oldest.key);
+		}
+	}
+
+	#add(key: string, text: string) {
+		const statement: Named = {
+			key,
+			live: true,
+			name: this.#prefix + this.#counter++,
+			text,
+			ends: undefined,
+			shape: undefined,
+			version: 0,
+			used: this.#clock++,
+			cost: { est: undefined },
+			alone: undefined,
+		};
+		this.#map.set(key, statement);
+		if (this.#map.size > limit) {
+			this.#evict();
+		}
+		return statement;
+	}
+
+	#set(strings: TemplateStringsArray | string[]) {
+		const x = new Map<string, Statement>();
+		this.#templates.set(strings, x);
+		return x;
+	}
+
+	/**
+	 * @param built - a query as built: its text and parameter types
+	 * @param prepare - whether the query runs as a prepared statement
+	 * @returns the statement for the query: the cache's entry for its text and parameter types, which
+	 *   this makes if there is none; or, without `prepare`, a new unnamed statement
+	 */
+	get(built: Built, prepare: boolean) {
+		if (!prepare) {
+			return this.#unnamed(built.text);
+		}
+
+		const tagged =
+				!built.dynamic && (this.#templates.get(built.strings) || this.#set(built.strings)),
+			cached = tagged && tagged.get(built.types);
+
+		if (cached && cached.live) {
+			cached.used = this.#clock++;
+			return cached;
+		}
+
+		const key = built.types + "\0" + built.text;
+		let statement = this.#map.get(key);
+		if (statement) {
+			statement.used = this.#clock++;
+		} else {
+			statement = this.#add(key, built.text);
+		}
+		if (tagged) {
+			tagged.set(built.types, statement);
+		}
+		return statement;
+	}
+
+	/** Empties the cache of prepared statements; the pool calls this once it has no connection left. */
+	clear() {
+		this.#map.forEach((x) => (x.live = false));
+		this.#map.clear();
+	}
 }
 
 /**
@@ -1874,307 +2176,5 @@ export class Pool {
 					: this.#close_awaited(c, "sql.close() called"),
 			),
 		);
-	}
-}
-
-/** @returns whether `job` is a query that may be pipelined behind other queries on a connection */
-function plain(job: Job | undefined): job is Waiting & QueryJob {
-	return job !== undefined && job.kind === "query" && !job.exclusive && !lonely(job.q);
-}
-
-/**
- * @returns whether `job` may go on a connection that has queries in flight: it is not a lease, not
- *   exclusive, and not a query that must run alone (see lonely())
- */
-function pipelined(job: Job) {
-	return job.kind === "describe" || plain(job);
-}
-
-function usable(c: Pooled) {
-	return (
-		!c.closed && !c.closing && !c.lease && !c.releasing && !c.retiring && !c.exclusive && !c.loading
-	);
-}
-
-/**
- * @returns whether `error`, which failed a query, is the server's answer to it, and not the end of
- * its session: a FATAL or PANIC error is the latter, as when the backend was terminated (57P01)
- */
-function answered(error: unknown) {
-	return error instanceof PostgresError && error.severity !== "FATAL" && error.severity !== "PANIC";
-}
-
-function ended(lease: Lease) {
-	return Errors.generic("UNSAFE_TRANSACTION", "The " + lease.kind + " has ended");
-}
-
-/** How a Queue emptied: by shift() (an element was handed out), by take(), or by remove() */
-export type Emptied = "served" | "taken" | "removed";
-
-/**
- * A FIFO queue of T, whose shift() is O(1). An element is never undefined, which marks an emptied
- * slot.
- */
-export class Queue<T extends {}> {
-	readonly #onempty: (how: Emptied) => void;
-	// Shifted slots are cleared, so that the queue does not keep what it gave out
-	#xs: (T | undefined)[] = [];
-	#head = 0;
-
-	/** @param onempty - called whenever shift(), take() or remove() empties the queue, with which of them did */
-	constructor(onempty: (how: Emptied) => void = () => {}) {
-		this.#onempty = onempty;
-	}
-
-	get length() {
-		return this.#xs.length - this.#head;
-	}
-
-	push(x: T) {
-		this.#xs.push(x);
-	}
-
-	/** @returns the first element, or undefined if the queue is empty */
-	peek() {
-		return this.#xs[this.#head];
-	}
-
-	/** @returns the first element, which the queue drops; throws if the queue is empty */
-	shift() {
-		const x = this.#xs[this.#head];
-		if (x === undefined) {
-			throw new Error("Bug: shift() of an empty Queue");
-		}
-		this.#xs[this.#head++] = undefined;
-		if (this.#head === this.#xs.length) {
-			this.#xs = [];
-			this.#head = 0;
-			this.#onempty("served");
-		} else if (this.#head > 1024 && this.#head * 2 > this.#xs.length) {
-			this.#xs = this.#xs.slice(this.#head);
-			this.#head = 0;
-		}
-		return x;
-	}
-
-	/** @returns every element, in order; the queue drops them all */
-	take() {
-		const all = this.#xs.slice(this.#head).filter((x): x is T => x !== undefined);
-		this.#xs = [];
-		this.#head = 0;
-		if (all.length) {
-			this.#onempty("taken");
-		}
-		return all;
-	}
-
-	/**
-	 * Drops the first element that `fn` returns true for.
-	 * @returns whether there was one
-	 */
-	remove(fn: (x: T) => boolean) {
-		for (let i = this.#head; i < this.#xs.length; i++) {
-			const x = this.#xs[i];
-			if (x !== undefined && fn(x)) {
-				this.#xs.splice(i, 1);
-				if (this.#head === this.#xs.length) {
-					this.#xs = [];
-					this.#head = 0;
-					this.#onempty("removed");
-				}
-				return true;
-			}
-		}
-		return false;
-	}
-}
-
-const limit = 2000;
-
-function alone(x: Known | Statement) {
-	return x.alone === undefined ? (x.alone = opens(x.text)) : x.alone;
-}
-
-/**
- * A cancel request for a query with another written behind it isn't sent, since the request could
- * cancel that one instead (see stop() in connection.ts). So a query that may be canceled runs alone:
- * the pool gives it a connection with nothing in flight (see plain()), and the connection writes
- * nothing behind it until it has finished. On a lease, the connection also waits for what is in
- * flight to end before it writes the query (see release() in connection.ts).
- *
- * @param q - a query, whose `cost` is set if the scheduler is on
- * @returns whether `q` has a signal (see Query.signal()), unless the scheduler's estimate of its
- *   statement is under `slow` milliseconds: such a statement is pipelined as usual, and a cancel of
- *   it is refused if another query was written behind it
- */
-function lonely(q: Query) {
-	return q.aborts !== null && !(q.cost && q.cost.est !== undefined && q.cost.est < slow);
-}
-
-function opens(text: string) {
-	if (begins.test(text)) {
-		return true;
-	}
-
-	starts.lastIndex = 0;
-	let match: RegExpExecArray | null;
-	while ((match = starts.exec(text))) {
-		const from = match.index + 5;
-		let i = from;
-		while (true) {
-			while (i < text.length && /\s/.test(text[i])) {
-				i++;
-			}
-
-			if (text[i] !== "/" || text[i + 1] !== "*") {
-				break;
-			}
-
-			const end = text.indexOf("*/", i + 2);
-			if (end === -1) {
-				return false;
-			}
-
-			i = end + 2;
-		}
-
-		if (i > from && transaction.test(text.slice(i, i + 12))) {
-			return true;
-		}
-
-		starts.lastIndex = Math.max(starts.lastIndex, i);
-	}
-
-	return false;
-}
-
-/** A pool's statements: the cache of its prepared statements, and what its scheduler knows of each text */
-class Statements {
-	readonly #scheduler: boolean;
-	readonly #prefix = Math.random().toString(36).slice(2, 10);
-	readonly #map = new Map<string, Named>();
-	readonly #templates = new WeakMap<TemplateStringsArray | string[], Map<string, Statement>>();
-	#counter = 1;
-	#clock = 0;
-	readonly #texts = new Map<string, Known>();
-
-	/**
-	 * @param scheduler - whether the pool's scheduler is on, so that an unnamed statement has the
-	 *   cost of its text
-	 */
-	constructor(scheduler: boolean) {
-		this.#scheduler = scheduler;
-	}
-
-	/**
-	 * @returns what the scheduler knows of `text`: one record for each text, which this makes if
-	 *   there is none
-	 */
-	known(text: string) {
-		let x = this.#texts.get(text);
-		if (x) {
-			return x;
-		}
-
-		this.#texts.set(text, (x = { text, est: undefined, alone: undefined }));
-		if (this.#texts.size > limit) {
-			for (const oldest of this.#texts.keys()) {
-				this.#texts.delete(oldest);
-				break;
-			}
-		}
-		return x;
-	}
-
-	#unnamed(text: string): Statement {
-		return {
-			key: null,
-			live: false,
-			name: "",
-			text,
-			ends: undefined,
-			shape: undefined,
-			version: 0,
-			used: 0,
-			cost: this.#scheduler ? this.known(text) : null,
-		};
-	}
-
-	#evict() {
-		let oldest: Named | undefined;
-		for (const x of this.#map.values()) {
-			if (oldest === undefined || x.used < oldest.used) {
-				oldest = x;
-			}
-		}
-		if (oldest !== undefined) {
-			oldest.live = false;
-			this.#map.delete(oldest.key);
-		}
-	}
-
-	#add(key: string, text: string) {
-		const statement: Named = {
-			key,
-			live: true,
-			name: this.#prefix + this.#counter++,
-			text,
-			ends: undefined,
-			shape: undefined,
-			version: 0,
-			used: this.#clock++,
-			cost: { est: undefined },
-			alone: undefined,
-		};
-		this.#map.set(key, statement);
-		if (this.#map.size > limit) {
-			this.#evict();
-		}
-		return statement;
-	}
-
-	#set(strings: TemplateStringsArray | string[]) {
-		const x = new Map<string, Statement>();
-		this.#templates.set(strings, x);
-		return x;
-	}
-
-	/**
-	 * @param built - a query as built: its text and parameter types
-	 * @param prepare - whether the query runs as a prepared statement
-	 * @returns the statement for the query: the cache's entry for its text and parameter types, which
-	 *   this makes if there is none; or, without `prepare`, a new unnamed statement
-	 */
-	get(built: Built, prepare: boolean) {
-		if (!prepare) {
-			return this.#unnamed(built.text);
-		}
-
-		const tagged =
-				!built.dynamic && (this.#templates.get(built.strings) || this.#set(built.strings)),
-			cached = tagged && tagged.get(built.types);
-
-		if (cached && cached.live) {
-			cached.used = this.#clock++;
-			return cached;
-		}
-
-		const key = built.types + "\0" + built.text;
-		let statement = this.#map.get(key);
-		if (statement) {
-			statement.used = this.#clock++;
-		} else {
-			statement = this.#add(key, built.text);
-		}
-		if (tagged) {
-			tagged.set(built.types, statement);
-		}
-		return statement;
-	}
-
-	/** Empties the cache of prepared statements; the pool calls this once it has no connection left. */
-	clear() {
-		this.#map.forEach((x) => (x.live = false));
-		this.#map.clear();
 	}
 }
