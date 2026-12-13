@@ -5,6 +5,22 @@ import type { Options } from "./index.ts";
 /** A tracing channel; Node 22 and later also tell whether any of its channels has subscribers */
 type Tracing = TracingChannel & { hasSubscribers?: boolean };
 
+function tracing(name: string): Tracing | null {
+	try {
+		return typeof dc.tracingChannel === "function" ? dc.tracingChannel(name) : null;
+	} catch {
+		return null;
+	}
+}
+
+function plain(name: string): Channel | null {
+	try {
+		return dc.channel(name);
+	} catch {
+		return null;
+	}
+}
+
 export const channels = {
 	query: tracing("postgres:query"),
 	connect: tracing("postgres:connect"),
@@ -69,20 +85,4 @@ export function finish(t: Tracing, context: object, error: unknown, result?: unk
 
 	t.asyncStart.publish(context);
 	t.asyncEnd.publish(context);
-}
-
-function tracing(name: string): Tracing | null {
-	try {
-		return typeof dc.tracingChannel === "function" ? dc.tracingChannel(name) : null;
-	} catch {
-		return null;
-	}
-}
-
-function plain(name: string): Channel | null {
-	try {
-		return dc.channel(name);
-	} catch {
-		return null;
-	}
 }
