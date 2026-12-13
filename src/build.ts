@@ -28,6 +28,14 @@ type Kind = "values" | "in" | "select" | "update" | "insert" | "call";
 /** Builds the text of a helper: `first` and `rest` are the arguments of `sql(first, ...rest)` */
 type Helper = (first: unknown, rest: unknown[], o: Context) => string;
 
+export function not_tagged() {
+	throw Errors.generic("NOT_TAGGED_CALL", "Query not called as a tagged template literal");
+}
+
+export function escape_identifier(x: string) {
+	return '"' + x.replace(/"/g, '""').replace(/\./g, '"."') + '"';
+}
+
 class NotTagged {
 	// oxlint-disable-next-line unicorn/no-thenable -- awaiting a call of sql that is not a tagged template throws NOT_TAGGED_CALL
 	then() {
@@ -74,86 +82,6 @@ export class Builder extends NotTagged {
 	}
 }
 
-export function build(query: Query, options: Options) {
-	const values: unknown[] = [],
-		oids: number[] = [],
-		o: Context = {
-			transform: options.transform,
-			infer: options.infer,
-			resolve: options.resolve,
-			values,
-			oids,
-			dynamic: !query.tagged,
-		};
-
-	let text: string;
-	if (query.tagged) {
-		text = stringify(query, o);
-	} else {
-		query.args.forEach((x) => value(x, o));
-		// oxlint-disable-next-line typescript/no-unnecessary-type-conversion -- unsafe() may be given a non-string, whose conversion fails the query with its own error
-		text = "" + query.strings[0];
-	}
-
-	if (values.length >= 65534) {
-		throw Errors.generic("MAX_PARAMETERS_EXCEEDED", "Max number of parameters (65534) exceeded");
-	}
-
-	const types = oids.join();
-	return { strings: query.strings, dynamic: o.dynamic, types, text, values, oids };
-}
-
-/** What build() makes of a query: its text, with the values and types of its parameters */
-export type Built = ReturnType<typeof build>;
-
-function stringify(q: Query, o: Context) {
-	let string = q.strings[0];
-
-	for (let i = 1; i < q.strings.length; i++) {
-		string += part(string, q.args[i - 1], o, q.strings[i]) + q.strings[i];
-	}
-
-	return string;
-}
-
-function part(before: string, x: unknown, o: Context, after = "") {
-	const fragments = is_fragments(x);
-	if (x instanceof Builder || x instanceof Identifier || is_fragment(x) || fragments) {
-		o.dynamic = true;
-	}
-
-	return is_fragment(x) && x.strings === join_strings
-		? joined(x.args[0], o, before, after)
-		: x instanceof Join
-			? joined(x, o, "", "")
-			: x instanceof Builder
-				? helper(before, x, o)
-				: is_fragment(x)
-					? fragment(x, o)
-					: x instanceof Identifier
-						? x.value
-						: fragments
-							? fragments_text(x as Query[], o)
-							: value(x, o);
-}
-
-function joined(join: Join, o: Context, before: string, after: string) {
-	let text = "";
-	join.items.forEach((item, i) => {
-		if (i > 0) {
-			text = spaced(text, fragment(join.separator, o));
-		}
-		text = spaced(text, part("", item, o));
-	});
-	if (before && text && !/\s$/.test(before) && !/^\s/.test(text)) {
-		text = " " + text;
-	}
-	if (after && text && !/^\s/.test(after) && !/\s$/.test(text)) {
-		text = text + " ";
-	}
-	return text;
-}
-
 function spaced(a: string, b: string) {
 	return a && b && !/\s$/.test(a) && !/^\s/.test(b) ? a + " " + b : a + b;
 }
@@ -187,6 +115,10 @@ function is_fragments(x: unknown) {
 	return fragments > 0;
 }
 
+function fragment(q: Query, o: Context) {
+	return q.tagged ? stringify(q, o) : q.strings[0];
+}
+
 /** @returns the text of each of `fragments`, after a space */
 function fragments_text(fragments: Query[], o: Context) {
 	let text = "";
@@ -196,8 +128,21 @@ function fragments_text(fragments: Query[], o: Context) {
 	return text;
 }
 
-function fragment(q: Query, o: Context) {
-	return q.tagged ? stringify(q, o) : q.strings[0];
+function joined(join: Join, o: Context, before: string, after: string) {
+	let text = "";
+	join.items.forEach((item, i) => {
+		if (i > 0) {
+			text = spaced(text, fragment(join.separator, o));
+		}
+		text = spaced(text, part("", item, o));
+	});
+	if (before && text && !/\s$/.test(before) && !/^\s/.test(text)) {
+		text = " " + text;
+	}
+	if (after && text && !/^\s/.test(after) && !/\s$/.test(text)) {
+		text = text + " ";
+	}
+	return text;
 }
 
 export function value(x: unknown, o: Context) {
@@ -216,17 +161,125 @@ export function value(x: unknown, o: Context) {
 	return "$" + o.values.length;
 }
 
-const builders: Record<Kind, Helper> = {
-	values: values_list,
-	in: (first, rest, o) => {
-		const x = values_list(first, rest, o);
-		return x === "()" ? "(null)" : x;
-	},
-	select,
-	update,
-	insert,
-	call,
-};
+/**
+ * @returns whether `x`, though an object, is one value: a Date, bytes, or a value from
+ * `sql.typed()` or `sql.json()`
+ */
+function is_value(x: unknown) {
+	return x instanceof Date || x instanceof Uint8Array || x instanceof Parameter;
+}
+
+/**
+ * @returns whether `x` is a row of a helper, whose fields are its values: an object that is neither
+ * a fragment nor one value
+ */
+function is_row(x: unknown): x is Columns {
+	return x !== null && typeof x === "object" && !is_fragment(x) && !is_value(x);
+}
+
+/** @returns the column names: `rest`, the names given after the object, flattened; else the object's keys */
+function columns(first: unknown, rest: unknown[]) {
+	return rest.length ? (rest.flat() as string[]) : Object.keys(first as object);
+}
+
+function empty(x: string) {
+	throw Errors.generic("NO_COLUMNS", "The " + x + " helper got no columns");
+}
+
+function column(x: string, o: Context) {
+	return o.transform.column.to ? o.transform.column.to(x) : x;
+}
+
+function escape_identifiers(xs: string[], o: Context) {
+	return xs.map((x) => escape_identifier(column(x, o))).join(",");
+}
+
+function values_builder(first: Columns[], picked: string[], o: Context) {
+	return first
+		.map((row) => "(" + picked.map((x) => part("values", row[x], o)).join(",") + ")")
+		.join(",");
+}
+
+/**
+ * @param first - an array of rows, or one row (an array of values, or an object), or one value (a
+ *                primitive, a fragment, or an object that is one value; but neither null nor
+ *                undefined, for which columns() throws)
+ * @returns the parenthesized values of each row, separated by commas
+ */
+function values_list(first: unknown, rest: unknown[], o: Context) {
+	const rows = Array.isArray(first) && first.length > 0 && is_row(first[0]),
+		row = rows
+			? first[0]
+			: Array.isArray(first) || is_row(first) || first === null || first === undefined
+				? first
+				: [first],
+		picked = columns(row, rest);
+
+	return values_builder((rows ? first : [row]) as Columns[], picked, o);
+}
+
+function update(first: unknown, rest: unknown[], o: Context) {
+	const row = first as Columns,
+		picked = columns(row, rest);
+	if (!picked.length) {
+		empty("update");
+	}
+
+	return picked
+		.map((x) => escape_identifier(column(x, o)) + "=" + part("values", row[x], o))
+		.join(",");
+}
+
+function insert(first: unknown, rest: unknown[], o: Context) {
+	if (Array.isArray(first) && first.every((x) => typeof x === "string")) {
+		return "(" + escape_identifiers(first.concat(rest.flat() as string[]), o) + ")";
+	}
+
+	const picked = columns(Array.isArray(first) ? first[0] || {} : first, rest);
+	if (!picked.length) {
+		empty("insert");
+	}
+
+	return (
+		"(" +
+		escape_identifiers(picked, o) +
+		")values" +
+		values_builder((Array.isArray(first) ? first : [first]) as Columns[], picked, o)
+	);
+}
+
+function member(x: unknown, o: Context) {
+	return is_fragment(x)
+		? fragment(x, o)
+		: x instanceof Identifier
+			? x.value
+			: escape_identifier(column(x as string, o));
+}
+
+function identifiers(first: unknown, o: Context) {
+	return Array.isArray(first) ? first.map((x) => member(x, o)).join(",") : member(first, o);
+}
+
+function select(first: unknown, rest: unknown[], o: Context) {
+	if (typeof first === "string") {
+		first = [first, ...rest];
+	}
+	if (Array.isArray(first)) {
+		return identifiers(first, o);
+	}
+
+	const row = first as Columns;
+	return columns(row, rest)
+		.map((x) => {
+			const v = row[x];
+			return (
+				(is_fragment(v) ? fragment(v, o) : v instanceof Identifier ? v.value : value(v, o)) +
+				" as " +
+				escape_identifier(column(x, o))
+			);
+		})
+		.join(",");
+}
 
 function call(first: unknown, rest: unknown[], o: Context) {
 	if (is_value(first)) {
@@ -241,6 +294,18 @@ function call(first: unknown, rest: unknown[], o: Context) {
 		.map((x) => escape_identifier(column(x, o)) + " => " + part("values", row[x], o))
 		.join(",");
 }
+
+const builders: Record<Kind, Helper> = {
+	values: values_list,
+	in: (first, rest, o) => {
+		const x = values_list(first, rest, o);
+		return x === "()" ? "(null)" : x;
+	},
+	select,
+	update,
+	insert,
+	call,
+};
 
 const clauses = new Map<string, Kind>([
 		["in", "in"],
@@ -302,11 +367,26 @@ const clauses = new Map<string, Kind>([
 		"into",
 	]);
 
-function helper(before: string, x: Builder, o: Context) {
-	const kind = context(before);
-	return kind
-		? builders[kind](x.first, x.rest, o)
-		: identifiers(typeof x.first === "string" ? [x.first, ...x.rest] : x.first, o);
+function previous(sql: string, i: number) {
+	while (i >= 0 && /\s/.test(sql[i])) {
+		i--;
+	}
+
+	if (sql[i] === '"') {
+		return '"';
+	}
+
+	const end = i + 1;
+	while (i >= 0 && /[a-z_0-9$.]/i.test(sql[i])) {
+		i--;
+	}
+
+	return sql.slice(i + 1, end).toLowerCase();
+}
+
+function insert_into(words: string[], sql: string, i: number) {
+	const target = words.length === 1 || (words.length === 3 && words[1] === "as");
+	return target && previous(sql, i) === "insert";
 }
 
 function context(sql: string): Kind | null {
@@ -383,152 +463,72 @@ function context(sql: string): Kind | null {
 	return null;
 }
 
-function previous(sql: string, i: number) {
-	while (i >= 0 && /\s/.test(sql[i])) {
-		i--;
+function helper(before: string, x: Builder, o: Context) {
+	const kind = context(before);
+	return kind
+		? builders[kind](x.first, x.rest, o)
+		: identifiers(typeof x.first === "string" ? [x.first, ...x.rest] : x.first, o);
+}
+
+function part(before: string, x: unknown, o: Context, after = "") {
+	const fragments = is_fragments(x);
+	if (x instanceof Builder || x instanceof Identifier || is_fragment(x) || fragments) {
+		o.dynamic = true;
 	}
 
-	if (sql[i] === '"') {
-		return '"';
+	return is_fragment(x) && x.strings === join_strings
+		? joined(x.args[0], o, before, after)
+		: x instanceof Join
+			? joined(x, o, "", "")
+			: x instanceof Builder
+				? helper(before, x, o)
+				: is_fragment(x)
+					? fragment(x, o)
+					: x instanceof Identifier
+						? x.value
+						: fragments
+							? fragments_text(x as Query[], o)
+							: value(x, o);
+}
+
+function stringify(q: Query, o: Context) {
+	let string = q.strings[0];
+
+	for (let i = 1; i < q.strings.length; i++) {
+		string += part(string, q.args[i - 1], o, q.strings[i]) + q.strings[i];
 	}
 
-	const end = i + 1;
-	while (i >= 0 && /[a-z_0-9$.]/i.test(sql[i])) {
-		i--;
+	return string;
+}
+
+export function build(query: Query, options: Options) {
+	const values: unknown[] = [],
+		oids: number[] = [],
+		o: Context = {
+			transform: options.transform,
+			infer: options.infer,
+			resolve: options.resolve,
+			values,
+			oids,
+			dynamic: !query.tagged,
+		};
+
+	let text: string;
+	if (query.tagged) {
+		text = stringify(query, o);
+	} else {
+		query.args.forEach((x) => value(x, o));
+		// oxlint-disable-next-line typescript/no-unnecessary-type-conversion -- unsafe() may be given a non-string, whose conversion fails the query with its own error
+		text = "" + query.strings[0];
 	}
 
-	return sql.slice(i + 1, end).toLowerCase();
-}
-
-function insert_into(words: string[], sql: string, i: number) {
-	const target = words.length === 1 || (words.length === 3 && words[1] === "as");
-	return target && previous(sql, i) === "insert";
-}
-
-function values_builder(first: Columns[], picked: string[], o: Context) {
-	return first
-		.map((row) => "(" + picked.map((x) => part("values", row[x], o)).join(",") + ")")
-		.join(",");
-}
-
-/**
- * @returns whether `x`, though an object, is one value: a Date, bytes, or a value from
- * `sql.typed()` or `sql.json()`
- */
-function is_value(x: unknown) {
-	return x instanceof Date || x instanceof Uint8Array || x instanceof Parameter;
-}
-
-/**
- * @returns whether `x` is a row of a helper, whose fields are its values: an object that is neither
- * a fragment nor one value
- */
-function is_row(x: unknown): x is Columns {
-	return x !== null && typeof x === "object" && !is_fragment(x) && !is_value(x);
-}
-
-/**
- * @param first - an array of rows, or one row (an array of values, or an object), or one value (a
- *                primitive, a fragment, or an object that is one value; but neither null nor
- *                undefined, for which columns() throws)
- * @returns the parenthesized values of each row, separated by commas
- */
-function values_list(first: unknown, rest: unknown[], o: Context) {
-	const rows = Array.isArray(first) && first.length > 0 && is_row(first[0]),
-		row = rows
-			? first[0]
-			: Array.isArray(first) || is_row(first) || first === null || first === undefined
-				? first
-				: [first],
-		picked = columns(row, rest);
-
-	return values_builder((rows ? first : [row]) as Columns[], picked, o);
-}
-
-function update(first: unknown, rest: unknown[], o: Context) {
-	const row = first as Columns,
-		picked = columns(row, rest);
-	if (!picked.length) {
-		empty("update");
+	if (values.length >= 65534) {
+		throw Errors.generic("MAX_PARAMETERS_EXCEEDED", "Max number of parameters (65534) exceeded");
 	}
 
-	return picked
-		.map((x) => escape_identifier(column(x, o)) + "=" + part("values", row[x], o))
-		.join(",");
+	const types = oids.join();
+	return { strings: query.strings, dynamic: o.dynamic, types, text, values, oids };
 }
 
-function insert(first: unknown, rest: unknown[], o: Context) {
-	if (Array.isArray(first) && first.every((x) => typeof x === "string")) {
-		return "(" + escape_identifiers(first.concat(rest.flat() as string[]), o) + ")";
-	}
-
-	const picked = columns(Array.isArray(first) ? first[0] || {} : first, rest);
-	if (!picked.length) {
-		empty("insert");
-	}
-
-	return (
-		"(" +
-		escape_identifiers(picked, o) +
-		")values" +
-		values_builder((Array.isArray(first) ? first : [first]) as Columns[], picked, o)
-	);
-}
-
-/** @returns the column names: `rest`, the names given after the object, flattened; else the object's keys */
-function columns(first: unknown, rest: unknown[]) {
-	return rest.length ? (rest.flat() as string[]) : Object.keys(first as object);
-}
-
-function empty(x: string) {
-	throw Errors.generic("NO_COLUMNS", "The " + x + " helper got no columns");
-}
-
-function identifiers(first: unknown, o: Context) {
-	return Array.isArray(first) ? first.map((x) => member(x, o)).join(",") : member(first, o);
-}
-
-function member(x: unknown, o: Context) {
-	return is_fragment(x)
-		? fragment(x, o)
-		: x instanceof Identifier
-			? x.value
-			: escape_identifier(column(x as string, o));
-}
-
-function select(first: unknown, rest: unknown[], o: Context) {
-	if (typeof first === "string") {
-		first = [first, ...rest];
-	}
-	if (Array.isArray(first)) {
-		return identifiers(first, o);
-	}
-
-	const row = first as Columns;
-	return columns(row, rest)
-		.map((x) => {
-			const v = row[x];
-			return (
-				(is_fragment(v) ? fragment(v, o) : v instanceof Identifier ? v.value : value(v, o)) +
-				" as " +
-				escape_identifier(column(x, o))
-			);
-		})
-		.join(",");
-}
-
-function column(x: string, o: Context) {
-	return o.transform.column.to ? o.transform.column.to(x) : x;
-}
-
-function escape_identifiers(xs: string[], o: Context) {
-	return xs.map((x) => escape_identifier(column(x, o))).join(",");
-}
-
-export function escape_identifier(x: string) {
-	return '"' + x.replace(/"/g, '""').replace(/\./g, '"."') + '"';
-}
-
-export function not_tagged() {
-	throw Errors.generic("NOT_TAGGED_CALL", "Query not called as a tagged template literal");
-}
+/** What build() makes of a query: its text, with the values and types of its parameters */
+export type Built = ReturnType<typeof build>;
