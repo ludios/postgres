@@ -50,3 +50,6 @@ a6e0c973cc34f6bb726c250a188426ed4a117832
 b23c2a4e538dc3fdc0082e115a636bf4df2367de
 d8121dddb99beabba533e26e74c0eba2cc23d2b1
 1bf237c3c275ef510b275055ad1306d9d0a4ee4a
+
+# types.ts: move serialize_array() and Parameter above `string`
+87b264363e638279dfa5f6edbf67c46e06ecc7bc
