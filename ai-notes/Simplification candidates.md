@@ -23,6 +23,7 @@ Six features each add a rule for "may something be written behind this exchange?
 - startup.ts: `attempt()` and `cancel()` both implement the timeout and settle-once. Their success conditions differ, and the gap in `upgrade()` where no one owns the socket belongs in src/socket.ts.
 - `scope()` in src/index.ts: a Scope class with a parent instead of the `above` and `outer` thunks.
 - Pure moves: src/index.ts into options, listen and transaction modules; src/pool.ts's Statements, Queue and monitoring; src/connection.ts's exchange types and row readers. New modules go directly in src/: package.json publishes only `/dist/*.js`.
+- Listen could take the factory of pools as an argument, as Subscribe does, instead of calling Postgres(), which is below it in src/index.ts (a cycle that local/declaration-order is disabled for); Listen could then move to its own module without an import cycle.
 
 ## Done
 
