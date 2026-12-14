@@ -116,6 +116,7 @@ function is_fragments(x: unknown) {
 }
 
 function fragment(q: Query, o: Context) {
+	// oxlint-disable-next-line local/declaration-order -- recursion: a fragment holds values of its own
 	return q.tagged ? stringify(q, o) : q.strings[0];
 }
 
@@ -134,6 +135,7 @@ function joined(join: Join, o: Context, before: string, after: string) {
 		if (i > 0) {
 			text = spaced(text, fragment(join.separator, o));
 		}
+		// oxlint-disable-next-line local/declaration-order -- recursion: an item may be a fragment, which holds values of its own
 		text = spaced(text, part("", item, o));
 	});
 	if (before && text && !/\s$/.test(before) && !/^\s/.test(text)) {
@@ -195,9 +197,12 @@ function escape_identifiers(xs: string[], o: Context) {
 }
 
 function values_builder(first: Columns[], picked: string[], o: Context) {
-	return first
-		.map((row) => "(" + picked.map((x) => part("values", row[x], o)).join(",") + ")")
-		.join(",");
+	return (
+		first
+			// oxlint-disable-next-line local/declaration-order -- recursion: a value may be a fragment, which holds values of its own
+			.map((row) => "(" + picked.map((x) => part("values", row[x], o)).join(",") + ")")
+			.join(",")
+	);
 }
 
 /**
@@ -225,9 +230,12 @@ function update(first: unknown, rest: unknown[], o: Context) {
 		empty("update");
 	}
 
-	return picked
-		.map((x) => escape_identifier(column(x, o)) + "=" + part("values", row[x], o))
-		.join(",");
+	return (
+		picked
+			// oxlint-disable-next-line local/declaration-order -- recursion: a value may be a fragment, which holds values of its own
+			.map((x) => escape_identifier(column(x, o)) + "=" + part("values", row[x], o))
+			.join(",")
+	);
 }
 
 function insert(first: unknown, rest: unknown[], o: Context) {
@@ -290,9 +298,12 @@ function call(first: unknown, rest: unknown[], o: Context) {
 	}
 
 	const row = first as Columns;
-	return columns(row, rest)
-		.map((x) => escape_identifier(column(x, o)) + " => " + part("values", row[x], o))
-		.join(",");
+	return (
+		columns(row, rest)
+			// oxlint-disable-next-line local/declaration-order -- recursion: a value may be a fragment, which holds values of its own
+			.map((x) => escape_identifier(column(x, o)) + " => " + part("values", row[x], o))
+			.join(",")
+	);
 }
 
 const builders: Record<Kind, Helper> = {

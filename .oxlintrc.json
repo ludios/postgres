@@ -29,7 +29,18 @@
 		"types/**"
 	],
 
+	// The rules named local/..., which oxlint_plugin.ts defines
+	"jsPlugins": ["./oxlint_plugin.ts"],
+
 	"overrides": [
+		{
+			"files": ["src/**"],
+			"rules": {
+				// As AGENTS.md asks, the "main" function goes at the end and depends
+				// on functions above it, which depend on functions further above.
+				"local/declaration-order": "error"
+			}
+		},
 		{
 			"files": ["tests/**"],
 			"rules": {

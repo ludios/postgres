@@ -142,6 +142,7 @@ class Listen {
 		if (this.#sql) {
 			return this.#sql;
 		}
+		// oxlint-disable-next-line local/declaration-order -- Postgres() makes the Listen, which needs a pool of its own
 		const pool = Postgres({
 			...this.#options,
 			max: 1,
