@@ -865,13 +865,7 @@ test("A query refused with a FATAL error rejects with the peer error instead of 
 
 	await new Promise<void>((r) => server.listen(0, "localhost", r));
 	await using _close = defer(() => server.close());
-	// Without the type load, which a FATAL error would make the pool retry as a failed attempt
-	const sql = postgres({
-		...options,
-		host: "localhost",
-		port: port_of(server),
-		fetch_types: false,
-	});
+	const sql = postgres({ ...options, host: "localhost", port: port_of(server) });
 	const code = await sql`select 1`.catch((e) => e.code);
 	// Ended before the check, not by `await using` after it, so that the check also counts the
 	// unhandled rejections that Node reports while the pool ends
@@ -897,12 +891,7 @@ test("A FATAL error with the severity only in the S field rejects the query and 
 		}),
 	);
 	await using _close = defer(() => server.close());
-	await using pool = postgres({
-		...options,
-		host: "127.0.0.1",
-		port: port_of(server),
-		fetch_types: false,
-	});
+	await using pool = postgres({ ...options, host: "127.0.0.1", port: port_of(server) });
 	const query = await pool`select 1`.catch((e) => e.code),
 		begin = await pool.begin((tx) => tx`select 1`).catch((e) => e.code);
 

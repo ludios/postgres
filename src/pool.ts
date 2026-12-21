@@ -1932,7 +1932,12 @@ export class Pool {
 		}
 		// An orderly close is one that the pool asked for, not a failed attempt to open a connection
 		if (c.loading && !orderly && !this.#signal.aborted) {
-			this.#attempted(copy_error(error));
+			// A FATAL error that ends the type load may be momentary, as when the backend was
+			// terminated, so the first one counts as a lost connection, which the pool tries again.
+			// When the next attempt gets one too, that is the server's answer to the waiting requests.
+			const again = this.#outage !== null && this.#outage.retrying,
+				fatal = error.cause instanceof PostgresError ? error.cause : null;
+			this.#attempted(copy_error((again && fatal) || error));
 		}
 		if (!this.#ending) {
 			this.#replacing.push((c.index + 1) % (this.#options.path ? 1 : this.#options.host.length));
