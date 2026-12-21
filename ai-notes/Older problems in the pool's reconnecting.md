@@ -12,6 +12,13 @@ Problems that the reviews of 197912fd5f75 (2026-12-12, in `~/.ai-code-reviews/*/
 - A log sink that cancels a waiting job from the "connecting failed" line makes `rejecting` count a job that then isn't rejected.
 - Neither the outage at clock 0 that `pick()` now sees, nor the retry timer that `recovered()` now cancels, has a test.
 
+Claimed by the reviews of 0f7e45defade (2026-12-21, in `~/.ai-code-reviews/*/35b68d8310f3…`, its ID before a reword), and not checked:
+
+- A server that accepts the login and then never answers the type load leaves the queries waiting forever: `connect_timeout` is checked only when an attempt fails.
+- A `debug` callback that throws on the type query makes the pool repeat that query in microtasks, which starves timers.
+- A type load that ends halfway keeps its array types, so after a failover to a server with other OIDs, those stay.
+- An ERROR that ends the type load, such as a `statement_timeout` (57014), leaves arrays of custom types as text for the rest of the pool's life.
+
 ## Fixed
 
 - A short blip rejected every request for 10 to 20 s: `grow()` opens up to `max` connections in parallel while the pool is not in an outage, and `attempted()` counted each of their failures as one more "in a row". Now a failure counts only if an attempt began after the latest counted failure (`Outage.retrying`), which also covers connections that close together while they wait for the types. The "connected … after N failed attempts in a row" line therefore counts attempts that failed together as one. Only attempts that fail together have a test (tests/connection.test.ts); connections that close together while they wait for the types, and the log line of a failure that isn't counted, don't.

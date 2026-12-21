@@ -1,4 +1,4 @@
-Which porsager/postgres fixes are in this fork: those on `origin/master` since the fork point 2279b5d51f4e, and those on `origin/v3` (the 3.4.x releases) since it left master at e7dfa14519f3 (3.4.9). Reviewed on 2026-12-12 through b093f908ad19 (v4.3.0) on master and 501f4c16e067 (3.4.11) on v3. The next check starts with `git fetch origin && git log b093f908ad19..origin/master && git log 501f4c16e067..origin/v3`.
+Which porsager/postgres fixes are in this fork: those on `origin/master` since the fork point 2279b5d51f4e, and those on `origin/v3` (the 3.4.x releases) since it left master at e7dfa14519f3 (3.4.9). Reviewed on 2026-12-12 through b093f908ad19 (v4.3.0) on master and 501f4c16e067 (3.4.11) on v3, and on 2026-12-21 through ea2eacbfee43 on master. The next check starts with `git fetch origin && git log ea2eacbfee43..origin/master && git log 501f4c16e067..origin/v3`.
 
 The two fixes on `origin/v3` that aren't on master:
 
@@ -22,6 +22,23 @@ query_timeout and cancel_timeout (cd9c7d00557f), sql.batch (5d58913733b9), fewer
 - #1341: `insert into x ${sql([])}` builds `insert into x ()` instead of throwing NO_COLUMNS.
 - #1298: the listener connection closes after the last `unlisten()`, so the next `listen()` connects again.
 - The helper look-back in src/build.ts (#1329, #1380, #1365, #1374, #1373, #1376, #1369): mostly throws `x.replace is not a function`, with a few silent cases (`select a in (1,2) as b, ${sql({c:1})}`). A forward tokenizer that blanks comments and string constants fixes most at once, but a naive one made building 3–4× slower on text with comments; blank each appended chunk once in `stringify()` instead.
+
+Since v4.3.0 (upstream's tests for the first two fail on our library):
+
+- cf99502b798a: `return()` of a cursor's async iterator while a batch is in flight (not possible in a `for await` loop) hangs the connection. In src/query.ts, `return()` closes only through `prev`.
+- a2fe2dfa2100: a cursor canceled during a fetch goes on fetching, to its end, if the fetch finishes before the cancel request lands.
+- fc4d780f7dd7 (#1395): a pool that was refused connections doesn't grow back. It's the first item of [Older problems in the pool's reconnecting](<Older problems in the pool's reconnecting.md>).
+- 403a60cae217: a url parameter wins over the same key in `options.connection`.
+- bbfc372df8a7: the trace of a `.describe()` lacks the connection (by reading: a DescribeExchange has no trace).
+- de7e76f551af: a cancel request through a proxy that doesn't support half-close can cancel the next query. src/startup.ts ends the socket too (`socket.end(p.Cancel(…))`); not tried.
+
+1989d1aff81b and ca09bccffb48 don't apply (upstream's tests for them pass on our library); neither do 1c34ccf62af6 (lazy types) and 25ff9a20bfd3 (cancel_timeout).
+
+## Running upstream's tests on our library
+
+It finds regressions that our own tests miss when a commit changed them too. In a clone of upstream at 2279b5d51f4e (the fork point), replace the files in src/ with those of our dist/ (from `pnpm exec tsc -p tsconfig.build.json`), and run the same tests on an unchanged clone as a control. The tests use the fixed ports 5432 and 5433, so run them in `unshare --user --map-current-user --net --mount --keep-caps`, with `lo` up and a private /tmp. Run each file on its own: a test that hangs ends the run, and the unit tests leak PGSSLMODE into each other. Our library also needs `now` in the `timers` that the startup tests pass.
+
+On 2026-12-21, every failure that the control didn't share came from a deliberate change (casing transforms, CANCEL_NOT_SENT, notices and replication errors through LogTape, an invalid Date that the server refuses), except one regression, fixed in 0f7e45defade and 13457400ec9a.
 
 ## Found on the way (not upstream fixes)
 
