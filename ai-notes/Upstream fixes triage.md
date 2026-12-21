@@ -26,7 +26,7 @@ query_timeout and cancel_timeout (cd9c7d00557f), sql.batch (5d58913733b9), fewer
 Since v4.3.0 (upstream's tests for the first two fail on our library):
 
 - cf99502b798a: `return()` of a cursor's async iterator while a batch is in flight (not possible in a `for await` loop) hangs the connection. In src/query.ts, `return()` closes only through `prev`.
-- a2fe2dfa2100: a cursor canceled during a fetch goes on fetching, to its end, if the fetch finishes before the cancel request lands.
+- a2fe2dfa2100: a cursor canceled during a fetch fetches more batches, sometimes to its end (20 of 20 in one run), if the fetch finishes before the cancel request lands.
 - fc4d780f7dd7 (#1395): a pool that was refused connections doesn't grow back. It's the first item of [Older problems in the pool's reconnecting](<Older problems in the pool's reconnecting.md>).
 - 403a60cae217: a url parameter wins over the same key in `options.connection`.
 - bbfc372df8a7: the trace of a `.describe()` lacks the connection (by reading: a DescribeExchange has no trace).
