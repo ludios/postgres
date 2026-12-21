@@ -756,6 +756,27 @@ test("A type load that a FATAL error ends is read again, so arrays of custom typ
 	]);
 });
 
+test("A type load that a lost connection ends, and then a FATAL error, is read again", async () => {
+	let loads = 0;
+	await using proxy = await proxy_to_server({
+		from_client: (x, c) => {
+			if (!x.includes("pg_type") || ++loads > 2) {
+				return false;
+			}
+			c.server.destroy();
+			if (loads === 1) {
+				c.client.destroy();
+			} else {
+				c.client.end(error_response("FATAL", "57P01"));
+			}
+			return true;
+		},
+	});
+	await using pool = postgres({ ...options, host: proxy.host, port: proxy.port, max: 1 });
+
+	expect([(await pool`select 1 as x`)[0].x, loads]).toEqual([1, 3]);
+});
+
 test("Clean closes during startup reject queries and reserves instead of reconnecting forever", async () => {
 	let attempts = 0;
 
@@ -839,50 +860,19 @@ test("A clean close while fetching array types is retried when connect_timeout i
 	expect([x, closed, proxy.connections.length]).toEqual([1, true, 2]);
 });
 
-test("A query refused with a FATAL error rejects with the peer error instead of reconnecting forever", async () => {
-	let attempts = 0,
-		unhandled = 0;
-
-	const onunhandled = () => unhandled++;
-	process.on("unhandledRejection", onunhandled);
-	onTestFinished(() => {
-		process.off("unhandledRejection", onunhandled);
-	});
-
-	const server = net.createServer((socket) => {
-		let started = false;
-		attempts++;
-		socket.on("error", () => socket.destroy());
-		socket.on("data", () => {
-			if (started) {
-				socket.end(error_response("FATAL", "08P01"));
-			} else {
-				started = true;
-				socket.write(authenticated);
-			}
-		});
-	});
-
-	await new Promise<void>((r) => server.listen(0, "localhost", r));
-	await using _close = defer(() => server.close());
-	const sql = postgres({ ...options, host: "localhost", port: port_of(server) });
-	const code = await sql`select 1`.catch((e) => e.code);
-	// Ended before the check, not by `await using` after it, so that the check also counts the
-	// unhandled rejections that Node reports while the pool ends
-	await sql.end();
-
-	expect([code, attempts < 10, unhandled]).toEqual(["08P01", true, 0]);
-});
-
-test("A FATAL error with the severity only in the S field rejects the query and sql.begin with it", async () => {
-	const server = await listening(
+/**
+ * @param localized - whether the FATAL error has its severity only in the S field
+ * @returns a server that accepts a connection's startup, and answers whatever comes next with a
+ *   FATAL error, as PgBouncer does when its own login to PostgreSQL fails
+ */
+function refusing_server(localized = false) {
+	return listening(
 		net.createServer((socket) => {
 			let started = false;
 			socket.on("error", () => socket.destroy());
-			// Accepts the startup, and answers whatever comes next with the FATAL error
 			socket.on("data", () => {
 				if (started) {
-					socket.end(error_response("FATAL", "08P01", true));
+					socket.end(error_response("FATAL", "08P01", localized));
 				} else {
 					started = true;
 					socket.write(authenticated);
@@ -890,12 +880,74 @@ test("A FATAL error with the severity only in the S field rejects the query and 
 			});
 		}),
 	);
-	await using _close = defer(() => server.close());
-	await using pool = postgres({ ...options, host: "127.0.0.1", port: port_of(server) });
-	const query = await pool`select 1`.catch((e) => e.code),
-		begin = await pool.begin((tx) => tx`select 1`).catch((e) => e.code);
+}
 
-	expect([query, begin]).toEqual(["08P01", "08P01"]);
+// The FATAL error answers the type load (which is retried once) or, without one, the query itself
+test.each([true, false])(
+	"A query refused with a FATAL error rejects with the peer error instead of reconnecting forever (fetch_types: %s)",
+	async (fetch_types) => {
+		let attempts = 0,
+			unhandled = 0;
+
+		const onunhandled = () => unhandled++;
+		process.on("unhandledRejection", onunhandled);
+		onTestFinished(() => {
+			process.off("unhandledRejection", onunhandled);
+		});
+
+		const server = await refusing_server();
+		server.on("connection", () => attempts++);
+		await using _close = defer(() => server.close());
+		const sql = postgres({ ...options, host: "127.0.0.1", port: port_of(server), fetch_types });
+		const code = await sql`select 1`.catch((e) => e.code);
+		// Ended before the check, not by `await using` after it, so that the check also counts the
+		// unhandled rejections that Node reports while the pool ends
+		await sql.end();
+
+		expect([code, attempts, unhandled]).toEqual(["08P01", fetch_types ? 2 : 1, 0]);
+	},
+);
+
+test.each([true, false])(
+	"A FATAL error with the severity only in the S field rejects the query and sql.begin with it (fetch_types: %s)",
+	async (fetch_types) => {
+		const server = await refusing_server(true);
+		await using _close = defer(() => server.close());
+		await using pool = postgres({
+			...options,
+			host: "127.0.0.1",
+			port: port_of(server),
+			fetch_types,
+		});
+		const query = await pool`select 1`.catch((e) => e.code),
+			begin = await pool.begin((tx) => tx`select 1`).catch((e) => e.code);
+
+		expect([query, begin]).toEqual(["08P01", "08P01"]);
+	},
+);
+
+test("A FATAL error that ends the type load rejects the queries that wait while the pool ends", async () => {
+	const server = await refusing_server();
+	await using _close = defer(() => server.close());
+	const pool = postgres({ ...options, host: "127.0.0.1", port: port_of(server) }),
+		query = pool`select 1`.catch((e) => e.code);
+	await pool.end();
+
+	expect(await query).toBe("08P01");
+});
+
+test("A type load that a FATAL error ends on each of two hosts is read again on the third", async () => {
+	const servers = [await refusing_server(), await refusing_server()];
+	await using _close = defer(() => servers.forEach((server) => server.close()));
+	await using proxy = await proxy_to_server();
+	await using pool = postgres({
+		...options,
+		host: ["127.0.0.1", "127.0.0.1", proxy.host],
+		port: [...servers.map(port_of), proxy.port],
+		max: 1,
+	});
+
+	expect((await pool`select 1 as x`)[0].x).toBe(1);
 });
 
 /**

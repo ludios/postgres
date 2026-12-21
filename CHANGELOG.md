@@ -128,7 +128,7 @@ The open issues and pull requests were triaged into 33 correctness bugs, each wi
   - A `for await` cursor rejects when its connection closes between batches, instead of ending as if every row had been read (#1330), and one that fails in a transaction fails the transaction with its error.
   - A second `.signal()` replaces the first (#1342).
   - A `copy ... to stdout` that fails with its first rows rejects its pipeline, and no longer also crashes the process with an unhandled `error` (#1370).
-  - A FATAL error that ends the connection of the type load makes the pool read the types again; arrays of custom types stayed text (#1351).
+  - A FATAL error that ends the connection of the type load makes the pool read the types again; arrays of custom types stayed text (#1351). Once two attempts in a row, and as many as there are hosts, get one, the waiting queries reject with that error.
   - A query canceled while the server describes its parameters is not run (#1347).
   - A number for a `timestamptz`, `timestamp` or `date` parameter is milliseconds since 1970, as in v3 (#1324).
   - `bytea` values in the escape format (`bytea_output = 'escape'`) are read (#1382).

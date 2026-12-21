@@ -70,6 +70,8 @@ type Outage = {
 	 * one, doesn't show that the server is still down.
 	 */
 	retrying: boolean;
+	/** How many of the latest attempts in a row got a FATAL error after the login, while loading the types */
+	stopped: number;
 	/** When the next attempt may be made */
 	next_attempt: number;
 	/** The timer of the next attempt, while one is scheduled */
@@ -1040,18 +1042,22 @@ export class Pool {
 	/**
 	 * Records that an attempt to get a connection that takes queries failed: begins an outage if the
 	 * pool isn't in one, and counts the failure if it is one more in a row (see `Outage.retrying`).
-	 * Rejects the waiting jobs with a copy of `error` if every connection is leased, no attempt is in
+	 * Rejects the waiting jobs with a copy of the error if every connection is leased, no attempt is in
 	 * progress, and either the pool is ending or the failures don't look transient any more (see
 	 * `Outage.failure`); otherwise the jobs go on waiting.
-	 * @param error - what the attempt to connect failed with, or what closed a connection that was
+	 * @param failure - what the attempt to connect failed with, or what closed a connection that was
 	 *   waiting for the pool's types
+	 * @param fatal - the server's FATAL error, if that is what closed such a connection. It may be
+	 *   momentary, as when the backend was terminated, so it takes the place of `failure` only once
+	 *   the pool won't try again, or two attempts in a row, and as many as there are hosts, got one.
 	 */
-	#attempted(error: Failure) {
+	#attempted(failure: Failure, fatal: Failure | null = null) {
 		const current = (this.#outage ??= {
 			since: this.#timers.now(),
 			attempts: 0,
 			// So that this first failure is counted
 			retrying: true,
+			stopped: 0,
 			next_attempt: 0,
 			timer: null,
 			failure: null,
@@ -1061,16 +1067,20 @@ export class Pool {
 		if (counted) {
 			current.retrying = false;
 			current.attempts++;
+			current.stopped = fatal ? current.stopped + 1 : 0;
 			// The delay runs from when `backoff` returns
 			const delay_s = backoff_seconds(this.#options.backoff, current.attempts);
 			current.next_attempt = this.#timers.now() + 1000 * delay_s;
 		}
 		const delay_ms = Math.max(0, Math.round(current.next_attempt - this.#timers.now()));
 
-		const transient = !!error && (error.code === "CONNECTION_CLOSED" || error.code === "53300"),
+		const hosts = this.#options.path ? 1 : this.#options.host.length,
 			expired =
 				this.#options.connect_timeout &&
-				this.#timers.now() - current.since >= this.#options.connect_timeout * 1000;
+				this.#timers.now() - current.since >= this.#options.connect_timeout * 1000,
+			refused = counted && current.stopped >= Math.max(2, hosts),
+			error = fatal && (this.#ending || expired || refused) ? fatal : failure,
+			transient = !!error && (error.code === "CONNECTION_CLOSED" || error.code === "53300");
 
 		current.failure = !transient || expired ? { error } : null;
 		const rejecting =
@@ -1932,12 +1942,9 @@ export class Pool {
 		}
 		// An orderly close is one that the pool asked for, not a failed attempt to open a connection
 		if (c.loading && !orderly && !this.#signal.aborted) {
-			// A FATAL error that ends the type load may be momentary, as when the backend was
-			// terminated, so the first one counts as a lost connection, which the pool tries again.
-			// When the next attempt gets one too, that is the server's answer to the waiting requests.
-			const again = this.#outage !== null && this.#outage.retrying,
-				fatal = error.cause instanceof PostgresError ? error.cause : null;
-			this.#attempted(copy_error((again && fatal) || error));
+			const { cause } = error,
+				fatal = cause instanceof PostgresError && !answered(cause);
+			this.#attempted(copy_error(error), fatal ? copy_error(cause) : null);
 		}
 		if (!this.#ending) {
 			this.#replacing.push((c.index + 1) % (this.#options.path ? 1 : this.#options.host.length));
