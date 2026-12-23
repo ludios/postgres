@@ -5,7 +5,7 @@ The two fixes on `origin/v3` that aren't on master:
 - 9d7367551c45 (3.4.11), `sql()` and `sql.savepoint()` take only an array with a `raw` array as a tagged template: the same change as master's b0faec16a141, ported as 5059f60cefb8.
 - c9a09ced71d6 (3.4.10), a query that fails to build or to serialize no longer breaks its connection: doesn't apply. `query()` in src/pool.ts builds a query before any connection gets it (`unbuilt()` rejects one that fails), and `write()` in src/connection.ts catches a parameter that fails to serialize. tests/queries.test.ts ("Undefined value in a pipelined query…", "…cursor…") and tests/transactions.test.ts ("…outside a transaction leaves the connection usable") check the same results as upstream's test. On purpose, the fork differs inside a transaction: the failed query aborts it (CHANGELOG.md, "Upgrading from v3"), where v3 lets a transaction opened by hand commit the rest.
 
-The fork can't cherry-pick (TypeScript, oxfmt, vitest), so each port is a rewrite whose commit message says "Ported from upstream's SHA (#issue)": `git log --grep "Ported from upstream"`. CHANGELOG.md's v4.0.0 "Fixed" section lists the ports of 2026-12-10, except 5059f60cefb8, which is under "Security".
+The fork can't cherry-pick (TypeScript, oxfmt, vitest), so each port is a rewrite whose commit message says "Ported from upstream's SHA (#issue)": `git log --grep "Ported from upstream"`. CHANGELOG.md's v4.0.0 "Fixed" section lists the ports, except 5059f60cefb8, which is under "Security", and that of a2fe2dfa2100, which is in "Canceling a cursor between batches stops it" under "New".
 
 ## Declined by the user (don't ask again unless upstream changes them)
 
@@ -23,11 +23,8 @@ query_timeout and cancel_timeout (cd9c7d00557f), sql.batch (5d58913733b9), fewer
 - #1298: the listener connection closes after the last `unlisten()`, so the next `listen()` connects again.
 - The helper look-back in src/build.ts (#1329, #1380, #1365, #1374, #1373, #1376, #1369): mostly throws `x.replace is not a function`, with a few silent cases (`select a in (1,2) as b, ${sql({c:1})}`). A forward tokenizer that blanks comments and string constants fixes most at once, but a naive one made building 3–4× slower on text with comments; blank each appended chunk once in `stringify()` instead.
 
-Since v4.3.0 (upstream's tests for the first two fail on our library):
+Since v4.3.0 (cf99502b798a, a2fe2dfa2100 and fc4d780f7dd7 were ported on 2026-12-23):
 
-- cf99502b798a: `return()` of a cursor's async iterator while a batch is in flight (not possible in a `for await` loop) hangs the connection. In src/query.ts, `return()` closes only through `prev`.
-- a2fe2dfa2100: a cursor canceled during a fetch fetches more batches, sometimes to its end (20 of 20 in one run), if the fetch finishes before the cancel request lands.
-- fc4d780f7dd7 (#1395): a pool that was refused connections doesn't grow back. It's the first item of [Older problems in the pool's reconnecting](<Older problems in the pool's reconnecting.md>).
 - 403a60cae217: a url parameter wins over the same key in `options.connection`.
 - bbfc372df8a7: the trace of a `.describe()` lacks the connection (by reading: a DescribeExchange has no trace).
 - de7e76f551af: a cancel request through a proxy that doesn't support half-close can cancel the next query. src/startup.ts ends the socket too (`socket.end(p.Cancel(…))`); not tried.
