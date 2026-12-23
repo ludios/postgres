@@ -23,8 +23,12 @@ const R = 82,
 	D = 68,
 	Z = 90;
 
-/** Lets the pool stop the attempts of `open`, and destroy the sockets that they opened. */
-export type Signal = { aborted: boolean; sockets: Set<Socket> };
+/**
+ * Lets the pool stop its open() calls: once `aborted` is true, open() begins no further attempt, and
+ * each function in `attempts` gives up one attempt in progress, which destroys its socket, also one
+ * that hasn't connected yet.
+ */
+export type Signal = { aborted: boolean; attempts: Set<() => void> };
 
 function unsupported(type: number) {
 	throw Errors.generic(
@@ -599,6 +603,7 @@ function attempt(options: Options, host: string | null, port: number, signal: Si
 			raw: RawSocket | null = null,
 			settled = false;
 
+		signal.attempts.add(abort);
 		session().then(fulfil, give_up);
 
 		/** @returns whether the attempt was still unsettled: then it is settled now, and its timer cleared */
@@ -610,19 +615,12 @@ function attempt(options: Options, host: string | null, port: number, signal: Si
 			if (timer) {
 				clearTimeout(timer);
 			}
-			if (opened) {
-				signal.sockets.delete(opened);
-			}
+			signal.attempts.delete(abort);
 			return true;
 		}
 
 		function fulfil(ready: Ready) {
 			if (!settle()) {
-				return;
-			}
-			if (signal.aborted) {
-				destroy();
-				reject(fail("CONNECTION_DESTROYED"));
 				return;
 			}
 			ready.socket.onclose = () => {};
@@ -637,6 +635,10 @@ function attempt(options: Options, host: string | null, port: number, signal: Si
 			reject(error);
 		}
 
+		function abort() {
+			give_up(fail("CONNECTION_DESTROYED"));
+		}
+
 		/** Destroys the socket, or the raw socket that is still connecting */
 		function destroy() {
 			if (opened) {
@@ -649,20 +651,12 @@ function attempt(options: Options, host: string | null, port: number, signal: Si
 		async function session() {
 			const socket = await open_socket(options, host, port, (x) => (raw = x));
 			opened = socket;
-			if (settled || signal.aborted) {
+			if (settled) {
 				socket.destroy();
 				throw fail("CONNECTION_DESTROYED");
 			}
 
-			signal.sockets.add(socket);
-			socket.onclose = (error) =>
-				give_up(
-					signal.aborted
-						? fail("CONNECTION_DESTROYED")
-						: error && error.code
-							? error
-							: fail("CONNECTION_CLOSED"),
-				);
+			socket.onclose = (error) => give_up(error && error.code ? error : fail("CONNECTION_CLOSED"));
 			socket.keep_alive(options.keep_alive);
 			await negotiate(socket, options);
 			if (secured(options) && !socket.encrypted) {
@@ -881,7 +875,7 @@ function actual(want: string | null, { readOnly, standby }: Ready["attributes"])
 
 export async function open(
 	options: Options,
-	signal: Signal = { aborted: false, sockets: new Set() },
+	signal: Signal = { aborted: false, attempts: new Set() },
 	first = 0,
 ) {
 	const hosts = options.path ? [null] : options.host,

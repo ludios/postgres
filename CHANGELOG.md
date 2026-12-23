@@ -93,7 +93,7 @@ The open issues and pull requests were triaged into 33 correctness bugs, each wi
 - While connections keep failing, queries and transactions reject at once with the connection error, each with its own error object, instead of waiting for the next attempt.
 - A failed connection attempt only rejects the waiting queries when no other attempt is under way and no connection can still serve them, so a connection that is still loading types is waited for.
 - A reserved connection released while its own queries are still in flight goes back to the pool only once they are answered and it is outside a transaction; otherwise it is closed.
-- `connect_timeout` destroys a TCP connection that is still being opened, so the process can exit.
+- `connect_timeout` destroys a TCP connection that is still being opened, so the process can exit. So does `sql.end()`, which doesn't wait for a connection attempt that no query needs.
 - A timeout longer than about 24.8 days, the longest delay that `setTimeout` can wait, is cut to that length. On Node.js, v3 let `setTimeout` fire such a timer after 1 ms, so that a `max_lifetime` or an `idle_timeout` of 30 days closed each connection at once.
 - `false` and `disable` in a `PG` environment variable turn an option off, as they do in the url. v3 kept them as text, which counts as true, so that `PGPREPARE=false` left prepared statements on.
 - A server that is ready before it has accepted the authentication is rejected with `AUTHENTICATION_INCOMPLETE`, so SCRAM cannot be skipped.

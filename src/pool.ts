@@ -543,7 +543,7 @@ export class Pool {
 	// How many queries a connection may have in flight before the pool places no more queries on
 	// it: max_pipeline, but at least 1. A lease's queries go to its connection without this limit.
 	readonly #max_inflight: number;
-	readonly #signal: Signal = { aborted: false, sockets: new Set() };
+	readonly #signal: Signal = { aborted: false, attempts: new Set() };
 	// The indexes of the hosts that the next connections try first, the next connection's first: see
 	// #replace()
 	#replacing: number[] = [];
@@ -1260,12 +1260,20 @@ export class Pool {
 		return c.close(why);
 	}
 
+	/** Gives up the attempts to connect that are in progress, for good: the pool won't connect again */
+	#abort() {
+		this.#signal.aborted = true;
+		this.#signal.attempts.forEach((give_up) => give_up());
+	}
+
 	#finishing() {
 		if (!this.#resolve_ending) {
 			return;
 		}
 
 		if (this.#waiting.length === 0) {
+			// #opened() would discard their connections
+			this.#abort();
 			for (const c of this.#connections) {
 				if (c.inflight === 0 && !c.lease) {
 					void this.#close_awaited(c, "sql.end() called");
@@ -2156,8 +2164,7 @@ export class Pool {
 				waiting: this.#waiting.length,
 			},
 		);
-		this.#signal.aborted = true;
-		this.#signal.sockets.forEach((x) => x.destroy());
+		this.#abort();
 		for (const job of this.#waiting.take()) {
 			this.#reject(
 				job,
