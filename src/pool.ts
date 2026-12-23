@@ -802,21 +802,37 @@ export class Pool {
 			);
 		}
 		this.#congestion = null;
+		this.#keep_alive();
 	}
 
 	/**
 	 * Starts the watchdog, unless it runs: every `watch_every`, while connections are open or
 	 * opening, requests wait, or throttled counts wait to be reported, it checks for congestion
 	 * (#congested()), for unfinished queries (each connection's unanswered()), for an end() that
-	 * does not finish, and reports the counts. The timer keeps no process alive.
+	 * does not finish, and reports the counts.
 	 */
 	#watch() {
-		if (this.#watchdog !== null) {
+		this.#watchdog ??= this.#timers.setTimeout(() => this.#tick(), watch_every);
+		this.#keep_alive();
+	}
+
+	/**
+	 * With `unref_sockets`, has the watchdog's timer keep the process alive while requests wait for a
+	 * connection, or for the pool to end: the timers and sockets of the attempts to connect don't, as
+	 * the pool also makes attempts that nobody waits for. Otherwise the timer keeps no process alive.
+	 */
+	#keep_alive() {
+		const timer = this.#watchdog;
+		if (timer === null || typeof timer.unref !== "function") {
 			return;
 		}
-		this.#watchdog = this.#timers.setTimeout(() => this.#tick(), watch_every);
-		if (typeof this.#watchdog.unref === "function") {
-			this.#watchdog.unref();
+		if (
+			this.#options.unref_sockets &&
+			(this.#waiting.length > 0 || this.#resolve_ending !== null)
+		) {
+			timer.ref();
+		} else {
+			timer.unref();
 		}
 	}
 
@@ -1191,8 +1207,8 @@ export class Pool {
 	 * and is not waiting for the pool's types to load: publishes `idle` for it, unless a cancel
 	 * request holds it (then, when the hold ends, #onready() calls this again, unless #onready()
 	 * closes the connection instead or the connection has already closed); with `unref_sockets`,
-	 * lets its socket go (unless queries wait that `c` could not take); and with `idle_timeout`,
-	 * starts its idle timer, or, if that is already running, counts the timeout from now again.
+	 * lets its socket go; and with `idle_timeout`, starts its idle timer, or, if that is already
+	 * running, counts the timeout from now again.
 	 * @param c - a connection that just opened, finished the last query it had in flight, was
 	 *   released, stopped waiting for the types, or stopped being held for a cancel request, after
 	 *   the pool has given it whatever waiting work it could
@@ -1205,7 +1221,7 @@ export class Pool {
 		if (!c.held) {
 			this.#event("idle", c);
 		}
-		if (this.#options.unref_sockets && this.#waiting.length === 0) {
+		if (this.#options.unref_sockets) {
 			c.unref();
 		}
 		const timeout = this.#options.idle_timeout;
@@ -1489,10 +1505,12 @@ export class Pool {
 			if (!(remaining > 0)) {
 				this.#connect();
 			} else if (this.#waiting.length) {
-				current.timer = this.#timers.setTimeout(() => {
-					current.timer = null;
-					this.#grow();
-				}, remaining);
+				current.timer = this.#unref(
+					this.#timers.setTimeout(() => {
+						current.timer = null;
+						this.#grow();
+					}, remaining),
+				);
 			}
 			return;
 		}
@@ -1559,7 +1577,6 @@ export class Pool {
 	 * @param c - an open connection
 	 */
 	#load_types(c: Pooled) {
-		this.#hold(c);
 		this.#types_loading = true;
 		c.loading = true;
 		void this.#types
@@ -1720,13 +1737,19 @@ export class Pool {
 		return null;
 	}
 
+	/** Queues `job`, until a connection can take it or (with `queue_timeout`) it has waited too long */
 	#wait(job: Job) {
 		job.since = this.#timers.now();
+		this.#waiting.push(job);
 		this.#watch();
-		if (!this.#options.queue_timeout) {
-			return job;
+		if (this.#options.queue_timeout) {
+			this.#limit_wait(job);
 		}
+		this.#drain();
+	}
 
+	/** Rejects `job` with QUEUE_TIMEOUT once it has waited for `queue_timeout` */
+	#limit_wait(job: Job) {
 		job.timer = this.#timers.setTimeout(() => {
 			job.timer = null;
 			if (this.#waiting.remove((x) => x === job)) {
@@ -1746,7 +1769,6 @@ export class Pool {
 		if (typeof job.timer.unref === "function") {
 			job.timer.unref();
 		}
-		return job;
 	}
 
 	#place(job: Waiting & (QueryJob | DescribeJob), lease?: Lease) {
@@ -1803,8 +1825,7 @@ export class Pool {
 			return;
 		}
 
-		this.#waiting.push(this.#wait(job));
-		this.#drain();
+		this.#wait(job);
 	}
 
 	#describe_only(q: Query, built: Built, lease?: Lease) {
@@ -2102,18 +2123,15 @@ export class Pool {
 		}
 
 		return new Promise<Lease>((resolve, fail) => {
-			this.#waiting.push(
-				this.#wait({
-					kind: "lease",
-					lease: kind,
-					resolve,
-					reject: fail,
-					queued: channels.pool && listened(channels.pool) ? this.#timers.now() : 0,
-					timer: null,
-					since: 0,
-				}),
-			);
-			this.#drain();
+			this.#wait({
+				kind: "lease",
+				lease: kind,
+				resolve,
+				reject: fail,
+				queued: channels.pool && listened(channels.pool) ? this.#timers.now() : 0,
+				timer: null,
+				since: 0,
+			});
 		});
 	}
 
@@ -2211,6 +2229,7 @@ export class Pool {
 		);
 		this.#ending = new Promise<void>((resolve) => {
 			this.#resolve_ending = resolve;
+			this.#watch();
 			if (timeout !== null) {
 				this.#end_timer = this.#timers.setTimeout(() => this.#destroy(timeout), timeout * 1000);
 			}

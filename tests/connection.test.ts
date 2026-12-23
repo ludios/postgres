@@ -1959,6 +1959,59 @@ test("unref_sockets lets the process exit after a connection waited for the type
 	expect([out, exited]).toEqual(["done", true]);
 }, 20_000);
 
+// In each case, the script prints something once its queries have settled, and then has nothing to do
+test.each([
+	[
+		"lets the process exit while a connection that no query waits for logs in",
+		{ min: 2, max: 2 },
+		// The second connection, which `min` asks for, goes to a server that never answers
+		"++sockets === 1 ? server() : silent()",
+		"await sql`select 1`; console.log(sql.stats.opening)",
+		"1",
+	],
+	[
+		"lets the process exit before the next attempt to connect if no query waits for it any more",
+		{ backoff: 60, queue_timeout: 0.1 },
+		"refused()",
+		"await sql`select 1`.catch((e) => console.log(e.code))",
+		"QUEUE_TIMEOUT",
+	],
+	[
+		"keeps the process alive while a query waits for the next attempt to connect",
+		{ backoff: 0.3 },
+		"++sockets === 1 ? refused() : server()",
+		"await sql`select 1`; console.log(sockets)",
+		"2",
+	],
+])(
+	"unref_sockets %s",
+	async (_, pool_options, socket, queries, expected) => {
+		const script = [
+			'import net from "node:net"',
+			"const postgres = (await import(" +
+				JSON.stringify(new URL("../src/index.ts", import.meta.url).href) +
+				")).default",
+			"const listener = net.createServer((x) => x.unref())",
+			'await new Promise((r) => listener.listen(0, "127.0.0.1", r))',
+			"listener.unref()",
+			"let sockets = 0",
+			`const server = () => net.connect(${pg_port}, "localhost")`,
+			'const silent = () => net.connect(listener.address().port, "127.0.0.1")',
+			'const refused = () => Promise.reject(Object.assign(new Error("refused"), { code: "53300" }))',
+			"const sql = postgres({",
+			"\t..." +
+				JSON.stringify({ ...options, connect_timeout: 30, unref_sockets: true, ...pool_options }) +
+				",",
+			`\tsocket: () => ${socket},`,
+			"})",
+			queries,
+		].join("\n");
+		const { out, exited, code } = await exits(script);
+		expect([out, exited, code]).toEqual([expected, true, 0]);
+	},
+	20_000,
+);
+
 test("unref_sockets lets the process exit after a query fails before it is sent", async () => {
 	// JSON.stringify throws on a BigInt, so the query fails while the connection writes it, and
 	// the server never gets the query

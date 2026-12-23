@@ -597,6 +597,10 @@ function attempt(options: Options, host: string | null, port: number, signal: Si
 		const timer =
 			options.connect_timeout &&
 			setTimeout(() => give_up(fail("CONNECT_TIMEOUT")), options.connect_timeout * 1000);
+		// With `unref_sockets`, whoever waits for the connection keeps the process alive
+		if (timer && options.unref_sockets && typeof timer.unref === "function") {
+			timer.unref();
+		}
 
 		// The socket, once connected; the raw socket while it connects
 		let opened: Socket | null = null,
@@ -657,6 +661,9 @@ function attempt(options: Options, host: string | null, port: number, signal: Si
 			}
 
 			socket.onclose = (error) => give_up(error && error.code ? error : fail("CONNECTION_CLOSED"));
+			if (options.unref_sockets) {
+				socket.unref();
+			}
 			socket.keep_alive(options.keep_alive);
 			await negotiate(socket, options);
 			if (secured(options) && !socket.encrypted) {

@@ -48,7 +48,7 @@ The README has an [upgrade guide](./README.md#upgrading-from-v3), with a query t
 - **Pipelining anywhere in a transaction** is documented and tested: queries in a `Promise.all` between awaited ones are sent together and run in the order they were made (#951).
 - **Custom types by name:** `to` and `from` can be type names, looked up when the pool starts, with array types, for extension types such as pgvector (#1115, #719).
 - **`using` and `await using`:** `sql` ends the pool and a reserved connection is released when it goes out of scope (#886, #1094).
-- **`unref_sockets: true`** lets the process exit while connections are idle, like `allowExitOnIdle` in node-postgres (#869, #918).
+- **`unref_sockets: true`** lets the process exit while connections are idle, like `allowExitOnIdle` in node-postgres (#869, #918), and while the pool logs in on a connection, or waits to try to connect again, if no query waits for that.
 - **`min`:** connections kept open once the pool is used; `idle_timeout` closes only those above it (#672).
 - **`user` as a function**, called each time a connection opens, like `password`, for credentials that rotate (#881).
 - **Password file:** with no password given, `PGPASSFILE` or `~/.pgpass` is read as libpq reads it (#964).
