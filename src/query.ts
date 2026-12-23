@@ -227,7 +227,7 @@ export class Query extends Promise<any> {
 	declare connection: Connection | null | undefined;
 	/** Whether cancel() came before the query reached a connection: the pool refuses it then */
 	declare cancelled: boolean | undefined;
-	/** The error that a cancel() of a cursor between two of its steps fails the cursor with */
+	/** For a cursor that cancel() was called for: the error that it fails with at its next step */
 	declare aborted: Failure | null | undefined;
 	/** When run() was called, by the options' `timers.now()`; null until then */
 	declare started: number | null;
@@ -367,10 +367,10 @@ export class Query extends Promise<any> {
 	 *   when the connection closes before then, which fails the query anyway. It rejects if the
 	 *   cancel request cannot be sent (say, because the network is down), and with CANCEL_NOT_SENT,
 	 *   without sending a request, if another query was already sent after this one on its
-	 *   connection, since the request could cancel that query instead (a cursor in a transaction
-	 *   then stops at its next batch, and the promise resolves). A cancel request is only a best
-	 *   effort, so leaving the rejection unhandled does not crash the process; the query then runs
-	 *   until it finishes on its own.
+	 *   connection, since the request could cancel that query instead (for a cursor in a
+	 *   transaction, the promise resolves then). A cancel request is only a best effort, so leaving
+	 *   the rejection unhandled does not crash the process; the query then runs until it finishes
+	 *   on its own, but a cursor stops after the batch that it is fetching.
 	 */
 	cancel() {
 		const cancelled = this.handler.cancel ? this.handler.cancel(this) : Promise.resolve();

@@ -1,3 +1,4 @@
+import net from "net";
 import { expect, test } from "vitest";
 import type { ISql, TransactionSql, Row } from "../types/index.js";
 import type { Failure } from "../src/errors.ts";
@@ -6,6 +7,7 @@ import {
 	sql,
 	options,
 	delay,
+	pg_port,
 	terminate,
 	proxy_to_server,
 	until_sleeping,
@@ -554,6 +556,123 @@ test("A cursor in a transaction canceled with a query written behind it stops at
 		})
 		.catch((e) => e.code);
 	expect([inside, calls, outcome]).toEqual([[undefined, "57014", 1], 1, "57014"]);
+});
+
+/**
+ * Cancels a cursor while the server works on one of its fetches, and has the cancel request reach
+ * the server only 300 ms after the cursor has got that fetch's row. The cursor has 20 rows, gets one
+ * per fetch, and each takes the server 100 ms.
+ * @param on - what the cursor runs on
+ * @param queued - whether to cancel the cursor while it waits behind another query that its
+ *   connection has sent, so that the fetch is the cursor's first; otherwise it is the second
+ * @returns the last row that the cursor got, and its outcome ("done", or the code of its error)
+ */
+async function canceled_late(on: "pool" | "reserved" | "transaction", queued: boolean) {
+	const got_row = Promise.withResolvers<void>();
+	let sockets = 0;
+	await using pool = postgres({
+		...options,
+		max: 1,
+		socket: async () => {
+			// Every socket after the pool's connection is for a cancel request
+			if (sockets++ > 0) {
+				await got_row.promise;
+				await delay(300);
+			}
+			return net.connect(pg_port, "localhost");
+		},
+	});
+
+	const run = async (sql: ISql) => {
+		const [{ pid }] = await sql`select pg_backend_pid() as pid`,
+			query = sql`select x, pg_sleep(0.1) from generate_series(1, 20) as x`,
+			cancel = () => until_sleeping(pid).then(() => query.cancel());
+		let last = 0;
+		if (queued) {
+			void sql`select pg_sleep(0.1)`.execute();
+			void cancel();
+		}
+		try {
+			for await (const [{ x }] of query.cursor(1)) {
+				last = x;
+				if (!queued && x === 1) {
+					void cancel();
+				}
+				if (x === (queued ? 1 : 2)) {
+					got_row.resolve();
+				}
+			}
+		} catch (e) {
+			return [last, (e as Failure).code];
+		}
+		return [last, "done"];
+	};
+
+	if (on === "pool") {
+		return await run(pool);
+	}
+	if (on === "reserved") {
+		using reserved = await pool.reserve();
+		return await run(reserved);
+	}
+	let outcome;
+	await pool
+		.begin(async (tx) => {
+			outcome = await run(tx);
+		})
+		.catch(() => {});
+	return outcome;
+}
+
+test("A cursor canceled during a fetch gets that fetch's rows and no more, also if the fetch finishes before the cancel request lands", async () => {
+	const outcomes = await Promise.all([
+		canceled_late("pool", false),
+		canceled_late("reserved", false),
+		canceled_late("transaction", false),
+	]);
+	expect(outcomes).toEqual([
+		[2, "57014"],
+		[2, "57014"],
+		[2, "57014"],
+	]);
+});
+
+test("A cursor canceled behind another query gets its first fetch's rows at most, also if that fetch finishes before the cancel request lands", async () => {
+	const outcomes = await Promise.all([
+		canceled_late("reserved", true),
+		canceled_late("transaction", true),
+	]);
+	expect(outcomes).toEqual([
+		[1, "57014"],
+		[1, "57014"],
+	]);
+});
+
+test("A cursor whose cancel request can't be sent stops after the batch that it fetches", async () => {
+	let sockets = 0,
+		calls = 0;
+	await using sql = postgres({
+		...options,
+		max: 1,
+		socket: async () => {
+			// Every socket after the pool's connection is for a cancel request
+			if (sockets++ > 0) {
+				throw Object.assign(new Error("down"), { code: "DOWN" });
+			}
+			return net.connect(pg_port, "localhost");
+		},
+	});
+	const [{ pid }] = await sql`select pg_backend_pid() as pid`,
+		query = sql`select pg_sleep(0.1) from generate_series(1, 5)`,
+		code = (e: Failure) => e.code,
+		outcome = query
+			.cursor(1, () => {
+				calls++;
+			})
+			.then(() => "resolved", code);
+	await until_sleeping(pid);
+	const cancelled = await query.cancel().then(() => "resolved", code);
+	expect([cancelled, await outcome, calls]).toEqual(["DOWN", "57014", 1]);
 });
 
 test("Aborting a cursor used as an async iterator stops it with 57014", async () => {

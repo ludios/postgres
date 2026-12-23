@@ -3019,13 +3019,23 @@ export class Connection {
 		return false;
 	}
 
+	/**
+	 * Cancels `query`, which the pool has placed on this connection.
+	 * @returns a promise that settles as the cancel request does; resolved, if none is needed; or
+	 *   rejected with CANCEL_NOT_SENT, if the request could cancel another query: see Query.cancel()
+	 */
 	cancel(query: Query) {
+		// A cursor stops at its next step, whether or not a cancel request stops the current one: the
+		// server may finish that step before the request arrives, and it drops a request that arrives
+		// between two steps
+		if (query.cursor_fn !== null) {
+			query.aborted = Errors.canceled();
+		}
 		const in_flight = this.#sent[0];
 		if (
 			this.#running.has(query) ||
 			(in_flight && in_flight.kind === "query" && in_flight.query === query && in_flight.awaiting)
 		) {
-			query.aborted = Errors.canceled();
 			return Promise.resolve();
 		}
 		// Called from the query's own debug callback or serializer: it fails as canceled, and whatever
@@ -3052,9 +3062,8 @@ export class Connection {
 			return Promise.resolve();
 		}
 		// A cancel request could cancel what was written behind `x`, but the cursor of a named portal
-		// can still stop at its next step, as between two batches
+		// still stops at its next step
 		if (cursor_of(x) !== null && !this.#nothing_behind(x)) {
-			query.aborted = Errors.canceled();
 			return Promise.resolve();
 		}
 
