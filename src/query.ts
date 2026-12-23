@@ -482,13 +482,16 @@ export class Query extends Promise<any> {
 		return {
 			[Symbol.asyncIterator]: () => ({
 				next: () => {
+					if (returned) {
+						return Promise.resolve({ done: true });
+					}
 					if (failure) {
 						const { error } = failure;
 						failure = null;
 						return Promise.reject(error);
 					}
-					if (returned || this.settled || (this.executed && !this.active)) {
-						return { done: true };
+					if (this.settled || (this.executed && !this.active)) {
+						return Promise.resolve({ done: true });
 					}
 
 					if (prev) {
@@ -523,7 +526,7 @@ export class Query extends Promise<any> {
 					if (prev) {
 						prev(CLOSE);
 					}
-					return { done: true };
+					return Promise.resolve({ done: true });
 				},
 			}),
 		};

@@ -140,7 +140,7 @@ The open issues and pull requests were triaged into 33 correctness bugs, each wi
   - On Cloudflare Workers, the next query waits for one whose parameter types were described, which Hyperdrive needs (#1319, #1388), and a failed sign-in keeps its own error (#1349).
   - On Deno, startup holds what arrives while it hands the socket over, instead of pausing the socket, which corrupted later TLS reads, and `onread` is used only from Deno 2.8 (#1346).
   - The package includes `UNLICENSE` (#1339).
-  - Calling `return()` on a cursor's async iterator while its `next()` waits for a batch (which a `for await` loop never does) closes the cursor after that batch, instead of hanging its connection.
+  - Calling `return()` on a cursor's async iterator while a `next()` still waits for its batch closes the cursor after that batch, instead of hanging its connection (#1401). Only code that calls the iterator's methods itself can do that: a `for await` loop doesn't call `return()` before `next()` has settled.
   - A pool that failed to open more connections, as when the server had too many (`53300`), tries again after the `backoff` once a query finds every connection busy, so it grows back to `max`; it kept its smaller size until a request that needs an idle connection, such as `sql.begin`, had to wait (#1395).
 
 ### Performance

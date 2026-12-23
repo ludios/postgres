@@ -231,6 +231,12 @@ test("Async iterator cursor surfaces an error arriving between batches", async (
 
 test("An async iterator cursor returned during a fetch gets that fetch's rows, then frees its connection", async () => {
 	await using sql = postgres({ ...options, max: 1 });
+	/**
+	 * Calls return() on a cursor's iterator while a next() waits for the second of five rows
+	 * @param sql - what the cursor runs on
+	 * @returns what that next() gave, what a next() after the return() gave, and the rows of a query
+	 *   made on `sql` afterwards, or "hung" if they didn't come within 2 s
+	 */
 	const early = async (sql: ISql) => {
 		const cursor = sql`select x from generate_series(1, 5) as x`.cursor(1),
 			iterator = cursor[Symbol.asyncIterator]();
@@ -244,18 +250,40 @@ test("An async iterator cursor returned during a fetch gets that fetch's rows, t
 		];
 	};
 	const outcomes = [await early(sql)];
-	const reserved = await sql.reserve();
-	outcomes.push(await early(reserved));
-	reserved.release();
+	{
+		using reserved = await sql.reserve();
+		outcomes.push(await early(reserved));
+	}
 	outcomes.push(await sql.begin(early));
 	const expected = [{ value: [{ x: 2 }], done: false }, { done: true }, [{ x: "free" }]];
 	expect(outcomes).toEqual([expected, expected, expected]);
 });
 
 test("An async iterator cursor returned before its first next() doesn't run its query", async () => {
-	const iterator = sql`select 1 / 0`.cursor(1)[Symbol.asyncIterator]();
+	let sockets = 0;
+	await using sql = postgres({
+		...options,
+		socket: async () => {
+			sockets++;
+			return net.connect(pg_port, "localhost");
+		},
+	});
+	const iterator = sql`select 1`.cursor(1)[Symbol.asyncIterator]();
 	await iterator.return!();
-	expect(await iterator.next()).toEqual({ done: true });
+	const next = await iterator.next();
+	await delay(10);
+	expect([next, sockets]).toEqual([{ done: true }, 0]);
+});
+
+test("An async iterator cursor that failed between batches is done after return()", async () => {
+	await using sql = postgres({ ...options, max: 1 });
+	const query = sql`select generate_series(1, 10) as x, pg_backend_pid() as pid`,
+		iterator = query.cursor(1)[Symbol.asyncIterator](),
+		{ value } = await iterator.next();
+	await terminate(value[0].pid);
+	const code = await query.catch((e) => e.code);
+	await iterator.return!();
+	expect([code, await iterator.next().then((x) => x)]).toEqual(["57P01", { done: true }]);
 });
 
 test("A cursor in a transaction that resumes while another query waits on its description gives each its own answer", async () => {
