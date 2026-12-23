@@ -141,7 +141,7 @@ The open issues and pull requests were triaged into 33 correctness bugs, each wi
   - On Deno, startup holds what arrives while it hands the socket over, instead of pausing the socket, which corrupted later TLS reads, and `onread` is used only from Deno 2.8 (#1346).
   - The package includes `UNLICENSE` (#1339).
   - Calling `return()` on a cursor's async iterator while a `next()` still waits for its batch closes the cursor after that batch, instead of hanging its connection (#1401). Only code that calls the iterator's methods itself can do that: a `for await` loop doesn't call `return()` before `next()` has settled.
-  - A pool that failed to open more connections, as when the server had too many (`53300`), tries again after the `backoff` once a query finds every connection busy, so it grows back to `max`; it kept its smaller size until a request that needs an idle connection, such as `sql.begin`, had to wait (#1395).
+  - A pool that failed to open another connection, as when the server had too many (`53300`), tries again when a query finds every connection busy and the `backoff` has passed, so it can grow to `max` again. It tried again only when a request had to wait, such as a `sql.begin`; other queries were pipelined on the busy connections, so the pool could stay small (#1395).
 
 ### Performance
 

@@ -958,21 +958,11 @@ export class Pool {
 	}
 
 	/**
-	 * @returns whether a job that finds every connection busy should wait, so that #grow() opens
-	 *   another, rather than go on a busy one. In an outage, a job waits only to make #grow() begin
-	 *   an attempt that is due, and the jobs otherwise share the open connections, as they do in a
-	 *   pool that has `max`: until the next attempt is due, and while it is in progress.
+	 * @returns the connection that `job` should go on now, or null if it should wait. If every
+	 *   connection is busy, a job that may be pipelined waits for a new connection while the pool can
+	 *   open one, but not in an outage, whose next attempt may well fail or hang: it goes on a busy
+	 *   connection then, and the caller has #grow() make that attempt.
 	 */
-	#should_grow() {
-		if (this.#connections.size + this.#opening >= this.#options.max) {
-			return false;
-		}
-		return (
-			this.#outage === null ||
-			(this.#opening === 0 && this.#timers.now() >= this.#outage.next_attempt)
-		);
-	}
-
 	#pick(job: Job) {
 		const statement = job.kind === "query" ? job.statement : null,
 			any = !statement || !statement.name;
@@ -995,7 +985,7 @@ export class Pool {
 			return best;
 		}
 
-		if (this.#should_grow()) {
+		if (this.#connections.size + this.#opening < this.#options.max && this.#outage === null) {
 			return null;
 		}
 
@@ -1004,6 +994,7 @@ export class Pool {
 		}
 		return best &&
 			this.#opening &&
+			!this.#outage?.retrying &&
 			best.inflight >= Math.ceil(this.#waiting.length / (this.#opening + 1))
 			? null
 			: best;
@@ -1462,7 +1453,13 @@ export class Pool {
 		);
 	}
 
-	#grow() {
+	/**
+	 * Opens the connections that the waiting jobs and `min` ask for; in an outage, only makes the
+	 * next attempt, or schedules it if it isn't due yet and a job waits for it.
+	 * @param shared - whether a job has just gone on a busy connection. In an outage, it asks for
+	 *   another connection as a waiting job does, but only if the next attempt is due.
+	 */
+	#grow(shared = false) {
 		if (this.#ending && this.#waiting.length === 0) {
 			return;
 		}
@@ -1471,20 +1468,21 @@ export class Pool {
 			const current = this.#outage;
 			if (
 				this.#opening ||
-				!this.#waiting.length ||
+				!(this.#waiting.length || shared) ||
 				current.timer ||
 				[...this.#connections].some((x) => x.loading)
 			) {
 				return;
 			}
 			const remaining = current.next_attempt - this.#timers.now();
-			if (remaining > 0) {
+			// Not `remaining <= 0`, which is false for the NaN that a wrong `backoff` leads to
+			if (!(remaining > 0)) {
+				this.#connect();
+			} else if (this.#waiting.length) {
 				current.timer = this.#timers.setTimeout(() => {
 					current.timer = null;
 					this.#grow();
 				}, remaining);
-			} else {
-				this.#connect();
 			}
 			return;
 		}
@@ -1512,6 +1510,7 @@ export class Pool {
 	}
 
 	#drain() {
+		let shared = false;
 		for (let job = this.#waiting.peek(); job !== undefined; job = this.#waiting.peek()) {
 			const c = this.#pick(job);
 
@@ -1531,6 +1530,7 @@ export class Pool {
 			if (job.kind === "lease") {
 				this.#grant(c, job);
 			} else {
+				shared ||= c.inflight > 0;
 				this.#run(c, job);
 			}
 		}
@@ -1538,7 +1538,7 @@ export class Pool {
 			this.#event("wait", null, { waiting: this.#waiting.length });
 		}
 		this.#congested();
-		this.#grow();
+		this.#grow(shared);
 	}
 
 	/**
@@ -1687,7 +1687,8 @@ export class Pool {
 		if (this.#ending) {
 			this.#finishing();
 		} else {
-			this.#grow();
+			// The jobs that waited for the new connection may go on a busy one now (see #pick())
+			this.#drain();
 		}
 	}
 
@@ -1784,7 +1785,11 @@ export class Pool {
 
 		const c = this.#waiting.length === 0 && this.#pick(job);
 		if (c) {
+			const shared = c.inflight > 0;
 			this.#run(c, job);
+			if (shared && this.#outage !== null) {
+				this.#grow(shared);
+			}
 			return;
 		}
 

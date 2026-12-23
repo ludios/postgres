@@ -1688,6 +1688,56 @@ test("A pool whose attempts to open more connections failed grows to `max` once 
 	expect([limited, sql.stats.connections]).toEqual([1, 4]);
 });
 
+// How the attempt ends, `backoff`, and how many sockets the pool opens: its connection, the attempt
+// that begins the outage, and then one attempt for each of three queries, unless one still hangs
+test.each([
+	["hangs", () => 0.01, 3],
+	["fails", () => 0.01, 5],
+	// Each attempt is due at once, so the outage begins with one more
+	["fails, with a backoff that isn't a number", () => NaN, 6],
+])(
+	"A query doesn't wait for another connection while the attempt to open it %s",
+	async (how, backoff, expected) => {
+		let sockets = 0;
+		await using sql = postgres({
+			...options,
+			max: 3,
+			queue_timeout: 0.3,
+			backoff,
+			socket: async () => {
+				if (++sockets === 1) {
+					return net.connect(pg_port, "localhost");
+				}
+				if (sockets > 2 && how === "hangs") {
+					await new Promise(() => {});
+				}
+				throw Object.assign(new Error("down"), { code: "DOWN" });
+			},
+		});
+		/** @returns "ran" once `x` has resolved, or the code of the error that it rejected with */
+		const outcome = (x: Promise<unknown>) =>
+			x.then(
+				() => "ran",
+				(e) => e.code,
+			);
+		await sql`select 1`;
+		await Promise.all([sql`select pg_sleep(0.05)`, sql`select 1`]);
+		const busy = outcome(sql`select pg_sleep(0.6)`.execute()),
+			queries = [];
+		for (let i = 0; i < 3; i++) {
+			await delay(30);
+			queries.push(outcome(sql`select 1`.execute()));
+		}
+		await delay(5);
+		const opened = sockets;
+		expect([await busy, await Promise.all(queries), opened]).toEqual([
+			"ran",
+			["ran", "ran", "ran"],
+			expected,
+		]);
+	},
+);
+
 test("Errors from fast failures are separate objects for each query", async () => {
 	await using sql = postgres({ ...options, port: 1 });
 	const errors = [];
