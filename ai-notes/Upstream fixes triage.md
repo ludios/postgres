@@ -47,7 +47,6 @@ On 2026-12-21, every failure that the control didn't share came from a deliberat
 - Idea (Fable): a per-query `.timeout(ms)` that the server enforces and that keeps pipelining: an Execute of `select set_config('statement_timeout', '<ms>', true)` in the query's own Sync group (it stopped `pg_sleep(1)` at about 200 ms, and the next Sync group had `statement_timeout = 0` again). It can't serve an AbortSignal, and in a transaction block the setting lasts until the block ends.
 - Client-only libpq url parameters (`hostaddr`, `passfile`, `service`, `sslcert`, `sslkey`, `sslpassword`, …) go to the server as settings and fail with 42704; `?database=` overrides the startup database while `options.database` says otherwise.
 - `sql.unsafe('… $1 …', [x])` as a fragment drops its parameters (`fragment()` in src/build.ts).
-- `sql.end()` while a connection is in its TLS handshake waits for connect_timeout (`upgrade()` in src/socket.ts unlistens the raw socket).
 - Two savepoints started side by side abort the transaction when both fail (the second is nested in the first on the server).
 - On Deno, COPY backpressure still pauses and resumes the socket, which #1346 says corrupts node:tls reads there.
 - A PANIC is not treated as FATAL in src/connection.ts's close path.
