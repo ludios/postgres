@@ -3021,13 +3021,12 @@ export class Connection {
 
 	/**
 	 * Cancels `query`, which the pool has placed on this connection.
-	 * @returns a promise that settles as the cancel request does; resolved, if none is needed; or
-	 *   rejected with CANCEL_NOT_SENT, if the request could cancel another query: see Query.cancel()
+	 * @returns the promise that Query.cancel() returns
 	 */
 	cancel(query: Query) {
-		// A cursor stops at its next step, whether or not a cancel request stops the current one: the
-		// server may finish that step before the request arrives, and it drops a request that arrives
-		// between two steps
+		// A cursor stops instead of taking its next step, whether or not a cancel request stops the
+		// current one: the server may finish that one before the request arrives, and drops a request
+		// that arrives while the server waits for a command
 		if (query.cursor_fn !== null) {
 			query.aborted = Errors.canceled();
 		}
@@ -3047,9 +3046,17 @@ export class Connection {
 		const i = this.#pending.findIndex((x) => x.query === query);
 
 		if (i !== -1) {
-			const [x] = this.#pending.splice(i, 1);
-			if (x === this.#fence) {
-				this.#fence = null;
+			const x = this.#pending[i];
+			if (x.kind === "step") {
+				// The step stays, to close the cursor's portal: the end of the transaction waits for that
+				// (see #unfence())
+				x.end = true;
+				x.failure = null;
+			} else {
+				this.#pending.splice(i, 1);
+				if (x === this.#fence) {
+					this.#fence = null;
+				}
 			}
 			this.#settle_error(x, Errors.canceled());
 			this.#release();

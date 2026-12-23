@@ -677,6 +677,28 @@ test("A cursor canceled behind another query gets its first fetch's rows at most
 	]);
 });
 
+test("Canceling a cursor whose next fetch waits behind another query closes it, so that its transaction ends", async () => {
+	await using sql = postgres({ ...options, max: 1 });
+	let thrown;
+	const outcome = await sql
+		.begin(async (tx) => {
+			const [{ pid }] = await tx`select pg_backend_pid() as pid`,
+				query = tx`select generate_series(1, 10) as x`,
+				iterator = query.cursor(2)[Symbol.asyncIterator]();
+			await iterator.next();
+			// Nothing is sent behind a query that has a signal
+			void tx`select pg_sleep(0.3)`.signal(new AbortController().signal).execute();
+			await until_sleeping(pid);
+			const next = iterator.next().catch((e: Failure) => e.code);
+			await delay(10);
+			await query.cancel();
+			thrown = [await next, await iterator.next()];
+		})
+		.catch((e) => e.code);
+	const [{ x }] = await sql`select 1 as x`;
+	expect([thrown, outcome, x]).toEqual([["57014", { done: true }], "57014", 1]);
+});
+
 test("A cursor whose cancel request can't be sent stops after the batch that it fetches", async () => {
 	let sockets = 0,
 		calls = 0;

@@ -487,7 +487,7 @@ export class Query extends Promise<any> {
 						failure = null;
 						return Promise.reject(error);
 					}
-					if (returned || (this.executed && !this.active)) {
+					if (returned || this.settled || (this.executed && !this.active)) {
 						return { done: true };
 					}
 
