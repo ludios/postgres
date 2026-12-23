@@ -546,7 +546,7 @@ export class Pool {
 	readonly #signal: Signal = { aborted: false, attempts: new Set() };
 	// The indexes of the hosts that the next connections try first, the next connection's first: see
 	// #replace()
-	#replacing: number[] = [];
+	readonly #replacing: number[] = [];
 	// The pool's target, as its log lines name it
 	readonly #where: string;
 	// Counts the waits for a connection that timed out, for the lines about them
@@ -1982,18 +1982,16 @@ export class Pool {
 	/**
 	 * Has a later connection, which takes the place of one that closed, try the next host first.
 	 * @param host - the index of the closed connection's host
-	 * @param failed - whether the connection closed while it waited for the pool's types. The pool then
-	 *   gives up after as many such failures in a row as there are hosts (see #attempted()), so the
-	 *   very next attempt tries the next host, and the others that were to try `host` first do too:
-	 *   otherwise, connections that closed together would have the pool try one host again and again
-	 *   before it has tried them all.
+	 * @param failed - whether the connection closed while it waited for the pool's types. #attempted()
+	 *   rejects the waiting jobs once as many attempts in a row as there are hosts got a FATAL error
+	 *   that way, so each attempt must try another host: the very next one tries the next host first,
+	 *   and so do all the others that take the place of a closed connection, because a host that
+	 *   closed one of those may have failed as well.
 	 */
 	#replace(host: number, failed: boolean) {
 		const next = (host + 1) % (this.#options.path ? 1 : this.#options.host.length);
 		if (failed) {
-			this.#replacing = [next, ...this.#replacing.map((x) => (x === host ? next : x))];
-			this.#replacing.splice(this.#options.max);
-			return;
+			this.#replacing.fill(next);
 		}
 		this.#replacing.push(next);
 		if (this.#replacing.length > this.#options.max) {
@@ -2016,13 +2014,14 @@ export class Pool {
 		}
 		// An orderly close is one that the pool asked for, not a failed attempt to open a connection
 		const failed = c.loading && !orderly && !this.#signal.aborted;
+		// Before #attempted(), which may call code that makes the pool connect again (`backoff`, a log sink)
+		if (!this.#ending) {
+			this.#replace(c.index, failed);
+		}
 		if (failed) {
 			const { cause } = error,
 				fatal = cause instanceof PostgresError && !answered(cause);
 			this.#attempted(copy_error(error), fatal ? copy_error(cause) : null);
-		}
-		if (!this.#ending) {
-			this.#replace(c.index, failed);
 		}
 		c.retired.forEach((r) => r());
 		if (c.idle_timer) {

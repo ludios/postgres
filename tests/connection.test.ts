@@ -962,6 +962,31 @@ test.each([1, 4])(
 	},
 );
 
+test("After the type load, no connection goes back to a host whose FATAL error ended an earlier one", async () => {
+	// The second host is down, so an attempt that tries it first goes on to the third one
+	const servers = [await refusing_server(), await refusing_server(), await refusing_server()],
+		[first, down, third] = servers.map(port_of);
+	await using _close = defer(() => servers.forEach((server) => server.close()));
+	servers[1].close();
+	await using proxy = await proxy_to_server();
+	await using pool = postgres({
+		...options,
+		host: ["127.0.0.1", "127.0.0.1", "127.0.0.1", proxy.host],
+		port: [first, down, third, proxy.port],
+		max: 3,
+	});
+	const results = await Promise.all(
+		Array.from({ length: 4 }, () =>
+			pool`select 1 as x`.then(
+				([row]) => row.x,
+				(e) => e.code,
+			),
+		),
+	);
+
+	expect(results).toEqual([1, 1, 1, 1]);
+});
+
 /**
  * @param answer - `(socket, text) => void` answers a simple query, whose message has `text`
  * @returns a server that accepts a connection's startup, and answers each simple query after it
