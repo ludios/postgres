@@ -1221,10 +1221,37 @@ test("sql.end() doesn't wait for a connection attempt that no query needs", asyn
 	expect([opening, socket.destroyed]).toEqual([1, true]);
 }, 5000);
 
+test.each(["times out", "is canceled"])(
+	"sql.end() stops waiting for a connection attempt once the last query that waits for it %s",
+	async (how) => {
+		const silent = await listening(net.createServer((socket) => socket.resume()));
+		await using _close = defer(() => silent.close());
+		const sql = postgres({
+			...options,
+			host: "127.0.0.1",
+			port: port_of(silent),
+			connect_timeout: 30,
+			queue_timeout: how === "times out" ? 0.1 : 30,
+		});
+		const query = sql`select 1`,
+			code = query.catch((e) => e.code);
+		await delay(20);
+		const ended = sql.end();
+		if (how === "is canceled") {
+			// Until the pool has begun to end
+			await delay(20);
+			await query.cancel();
+		}
+		await ended;
+		expect(await code).toBe(how === "times out" ? "QUEUE_TIMEOUT" : "57014");
+	},
+	5000,
+);
+
 test("After sql.end({ timeout }), a socket that is still connecting doesn't keep the process alive", async () => {
 	// Nothing answers at 192.0.2.1 (TEST-NET-1). Without a route to it, connecting fails at once, and
 	// the test can't fail.
-	const { out, exited } = await exits(
+	const { out, exited, code } = await exits(
 		[
 			"const postgres = (await import(" +
 				JSON.stringify(new URL("../src/index.ts", import.meta.url).href) +
@@ -1238,7 +1265,7 @@ test("After sql.end({ timeout }), a socket that is still connecting doesn't keep
 			'console.log("done")',
 		].join("\n"),
 	);
-	expect([out, exited]).toEqual(["done", true]);
+	expect([out, exited, code]).toEqual(["done", true, 0]);
 }, 20_000);
 
 test("Cancel query while its connection is opening", async () => {

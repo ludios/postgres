@@ -24,9 +24,10 @@ const R = 82,
 	Z = 90;
 
 /**
- * Lets the pool stop its open() calls: once `aborted` is true, open() begins no further attempt, and
- * each function in `attempts` gives up one attempt in progress, which destroys its socket, also one
- * that hasn't connected yet.
+ * Lets the pool stop its open() calls: each function in `attempts` gives up one attempt in progress,
+ * and destroys its socket, also one that hasn't connected yet (but one that `options.socket` still
+ * has to return is destroyed only then). If `aborted` is true by then, open() doesn't go on to
+ * another host.
  */
 export type Signal = { aborted: boolean; attempts: Set<() => void> };
 
@@ -916,7 +917,7 @@ export async function open(
 					},
 				);
 				ready.socket.end(p.Terminate());
-			} else if (n + 1 < hosts.length) {
+			} else if (n + 1 < hosts.length && !signal.aborted) {
 				log.pool.debug("connecting to {target} failed; trying the next host: {reason}", {
 					target: target(options, host, port),
 					reason: reason(error),

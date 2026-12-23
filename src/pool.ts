@@ -1282,6 +1282,10 @@ export class Pool {
 		this.#signal.attempts.forEach((give_up) => give_up());
 	}
 
+	/**
+	 * Goes on with end(), if it was called and hasn't settled: once no job waits, gives up the attempts
+	 * to connect and closes the idle connections; and once no connection is left, settles end().
+	 */
 	#finishing() {
 		if (!this.#resolve_ending) {
 			return;
@@ -1764,6 +1768,7 @@ export class Pool {
 				// The jobs that waited behind it, say behind a job that needs an idle connection, may
 				// go now
 				this.#drain();
+				this.#finishing();
 			}
 		}, this.#options.queue_timeout * 1000);
 		if (typeof job.timer.unref === "function") {
@@ -2151,6 +2156,7 @@ export class Pool {
 			q.reject(query_error(Errors.canceled(), q, this.#options.debug));
 			// The jobs that waited behind it may go now
 			this.#drain();
+			this.#finishing();
 			return Promise.resolve();
 		}
 
