@@ -598,7 +598,7 @@ function attempt(options: Options, host: string | null, port: number, signal: Si
 		const timer =
 			options.connect_timeout &&
 			setTimeout(() => give_up(fail("CONNECT_TIMEOUT")), options.connect_timeout * 1000);
-		// With `unref_sockets`, whoever waits for the connection keeps the process alive
+		// See let_go()
 		if (timer && options.unref_sockets && typeof timer.unref === "function") {
 			timer.unref();
 		}
@@ -644,6 +644,23 @@ function attempt(options: Options, host: string | null, port: number, signal: Si
 			give_up(fail("CONNECTION_DESTROYED"));
 		}
 
+		/**
+		 * With `unref_sockets`, has the attempt's socket not keep the process alive, since the pool also
+		 * makes attempts that nobody waits for; whoever waits for the connection keeps it alive. This
+		 * counts from when the socket has connected: a pending connect() keeps the process alive
+		 * anyway, and Node may replace the socket's handle until then, to try the host's next address.
+		 */
+		function let_go(x: RawSocket) {
+			if (!options.unref_sockets || typeof x.unref !== "function") {
+				return;
+			}
+			if (x.connecting) {
+				x.once("connect", () => x.unref());
+			} else {
+				x.unref();
+			}
+		}
+
 		/** Destroys the socket, or the raw socket that is still connecting */
 		function destroy() {
 			if (opened) {
@@ -654,7 +671,11 @@ function attempt(options: Options, host: string | null, port: number, signal: Si
 		}
 
 		async function session() {
-			const socket = await open_socket(options, host, port, (x) => (raw = x));
+			const socket = await open_socket(options, host, port, (x) => {
+				raw = x;
+				// Now, as open_socket() returns a direct TLS socket only after the handshake
+				let_go(x);
+			});
 			opened = socket;
 			if (settled) {
 				socket.destroy();
@@ -662,8 +683,8 @@ function attempt(options: Options, host: string | null, port: number, signal: Si
 			}
 
 			socket.onclose = (error) => give_up(error && error.code ? error : fail("CONNECTION_CLOSED"));
-			if (options.unref_sockets) {
-				socket.unref();
+			if (options.socket) {
+				let_go(socket.raw);
 			}
 			socket.keep_alive(options.keep_alive);
 			await negotiate(socket, options);

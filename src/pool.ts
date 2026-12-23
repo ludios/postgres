@@ -785,6 +785,26 @@ export class Pool {
 	}
 
 	/**
+	 * With `unref_sockets`, has the watchdog's timer keep the process alive while requests wait for a
+	 * connection, or for the pool to end: the timers and sockets of the attempts to connect don't, as
+	 * the pool also makes attempts that nobody waits for. Otherwise the timer doesn't keep it alive.
+	 */
+	#keep_alive() {
+		const timer = this.#watchdog;
+		if (timer === null || typeof timer.unref !== "function") {
+			return;
+		}
+		if (
+			this.#options.unref_sockets &&
+			(this.#waiting.length > 0 || this.#resolve_ending !== null)
+		) {
+			timer.ref();
+		} else {
+			timer.unref();
+		}
+	}
+
+	/**
 	 * Ends the congestion, if any, as the queue has emptied (the queue calls this), and logs that
 	 * if the congestion was logged: with how the queue emptied, as only "served" means that the
 	 * pool kept up again.
@@ -814,26 +834,6 @@ export class Pool {
 	#watch() {
 		this.#watchdog ??= this.#timers.setTimeout(() => this.#tick(), watch_every);
 		this.#keep_alive();
-	}
-
-	/**
-	 * With `unref_sockets`, has the watchdog's timer keep the process alive while requests wait for a
-	 * connection, or for the pool to end: the timers and sockets of the attempts to connect don't, as
-	 * the pool also makes attempts that nobody waits for. Otherwise the timer keeps no process alive.
-	 */
-	#keep_alive() {
-		const timer = this.#watchdog;
-		if (timer === null || typeof timer.unref !== "function") {
-			return;
-		}
-		if (
-			this.#options.unref_sockets &&
-			(this.#waiting.length > 0 || this.#resolve_ending !== null)
-		) {
-			timer.ref();
-		} else {
-			timer.unref();
-		}
 	}
 
 	#tick() {
@@ -1207,7 +1207,7 @@ export class Pool {
 	 * and is not waiting for the pool's types to load: publishes `idle` for it, unless a cancel
 	 * request holds it (then, when the hold ends, #onready() calls this again, unless #onready()
 	 * closes the connection instead or the connection has already closed); with `unref_sockets`,
-	 * lets its socket go; and with `idle_timeout`, starts its idle timer, or, if that is already
+	 * unrefs its socket; and with `idle_timeout`, starts its idle timer, or, if that is already
 	 * running, counts the timeout from now again.
 	 * @param c - a connection that just opened, finished the last query it had in flight, was
 	 *   released, stopped waiting for the types, or stopped being held for a cancel request, after
@@ -1741,17 +1741,6 @@ export class Pool {
 		return null;
 	}
 
-	/** Queues `job`, until a connection can take it or (with `queue_timeout`) it has waited too long */
-	#wait(job: Job) {
-		job.since = this.#timers.now();
-		this.#waiting.push(job);
-		this.#watch();
-		if (this.#options.queue_timeout) {
-			this.#limit_wait(job);
-		}
-		this.#drain();
-	}
-
 	/** Rejects `job` with QUEUE_TIMEOUT once it has waited for `queue_timeout` */
 	#limit_wait(job: Job) {
 		job.timer = this.#timers.setTimeout(() => {
@@ -1774,6 +1763,17 @@ export class Pool {
 		if (typeof job.timer.unref === "function") {
 			job.timer.unref();
 		}
+	}
+
+	/** Queues `job` until a connection can take it, or it is rejected (see #limit_wait()) or canceled */
+	#wait(job: Job) {
+		job.since = this.#timers.now();
+		this.#waiting.push(job);
+		this.#watch();
+		if (this.#options.queue_timeout) {
+			this.#limit_wait(job);
+		}
+		this.#drain();
 	}
 
 	#place(job: Waiting & (QueryJob | DescribeJob), lease?: Lease) {

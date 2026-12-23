@@ -2022,6 +2022,22 @@ test.each([
 		"1",
 	],
 	[
+		"lets the process exit while a socket that tried two addresses waits for the login's answer",
+		{ queue_timeout: 0.3 },
+		// Nothing listens at the first address, so Node replaces the socket's handle for the second one
+		'net.connect({ port: listener.address().port, host: "two.test", lookup: (host, options, done) => done(null, [{ address: "127.0.0.2", family: 4 }, { address: "127.0.0.1", family: 4 }]) })',
+		"await sql`select 1`.catch((e) => console.log(e.code))",
+		"QUEUE_TIMEOUT",
+	],
+	[
+		"lets the process exit during a direct TLS handshake that no query waits for",
+		{ queue_timeout: 0.3, ssl: "require", sslnegotiation: "direct" },
+		// The library opens the socket itself, to the port that the script sets below
+		null,
+		"await sql`select 1`.catch((e) => console.log(e.code))",
+		"QUEUE_TIMEOUT",
+	],
+	[
 		"lets the process exit before the next attempt to connect if no query waits for it any more",
 		{ backoff: 60, queue_timeout: 0.1 },
 		"refused()",
@@ -2054,7 +2070,9 @@ test.each([
 			"\t..." +
 				JSON.stringify({ ...options, connect_timeout: 30, unref_sockets: true, ...pool_options }) +
 				",",
-			`\tsocket: () => ${socket},`,
+			socket === null
+				? '\thost: "127.0.0.1", port: listener.address().port,'
+				: `\tsocket: () => ${socket},`,
 			"})",
 			queries,
 		].join("\n");

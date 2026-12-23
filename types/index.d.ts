@@ -316,7 +316,7 @@ declare namespace postgres {
 			| undefined;
 		/** Reads plain and direct TLS connections into one shared buffer per connection (Node, Bun and Deno) @default true */
 		onread?: boolean | undefined;
-		/** Idle connections do not keep the process alive, so it can exit without sql.end() @default false */
+		/** Idle connections do not keep the process alive, so it can exit without sql.end(); nor do attempts to connect that nothing waits for, once TCP has connected @default false */
 		unref_sockets?: boolean | undefined;
 
 		/** @deprecated use `prepare: false` */

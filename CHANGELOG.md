@@ -48,7 +48,7 @@ The README has an [upgrade guide](./README.md#upgrading-from-v3), with a query t
 - **Pipelining anywhere in a transaction** is documented and tested: queries in a `Promise.all` between awaited ones are sent together and run in the order they were made (#951).
 - **Custom types by name:** `to` and `from` can be type names, looked up when the pool starts, with array types, for extension types such as pgvector (#1115, #719).
 - **`using` and `await using`:** `sql` ends the pool and a reserved connection is released when it goes out of scope (#886, #1094).
-- **`unref_sockets: true`** lets the process exit while connections are idle, like `allowExitOnIdle` in node-postgres (#869, #918), and while the pool logs in on a connection, or waits to try to connect again, if no query waits for that.
+- **`unref_sockets: true`** lets the process exit while connections are idle, like `allowExitOnIdle` in node-postgres (#869, #918), and while the pool logs in on a connection in the background, or waits to try to connect again after the last waiting query has timed out.
 - **`min`:** connections kept open once the pool is used; `idle_timeout` closes only those above it (#672).
 - **`user` as a function**, called each time a connection opens, like `password`, for credentials that rotate (#881).
 - **Password file:** with no password given, `PGPASSFILE` or `~/.pgpass` is read as libpq reads it (#964).
@@ -93,7 +93,7 @@ The open issues and pull requests were triaged into 33 correctness bugs, each wi
 - While connections keep failing, queries and transactions reject at once with the connection error, each with its own error object, instead of waiting for the next attempt.
 - A failed connection attempt only rejects the waiting queries when no other attempt is under way and no connection can still serve them, so a connection that is still loading types is waited for.
 - A reserved connection released while its own queries are still in flight goes back to the pool only once they are answered and it is outside a transaction; otherwise it is closed.
-- `connect_timeout` destroys a TCP connection that is still being opened, so the process can exit. So does `sql.end()`, which doesn't wait for a connection attempt that no query needs.
+- `connect_timeout` destroys a TCP connection that is still being opened, so the process can exit. So does `sql.end()`, which waits for a connection attempt only while a query waits for it.
 - A timeout longer than about 24.8 days, the longest delay that `setTimeout` can wait, is cut to that length. On Node.js, v3 let `setTimeout` fire such a timer after 1 ms, so that a `max_lifetime` or an `idle_timeout` of 30 days closed each connection at once.
 - `false` and `disable` in a `PG` environment variable turn an option off, as they do in the url. v3 kept them as text, which counts as true, so that `PGPREPARE=false` left prepared statements on.
 - A server that is ready before it has accepted the authentication is rejected with `AUTHENTICATION_INCOMPLETE`, so SCRAM cannot be skipped.

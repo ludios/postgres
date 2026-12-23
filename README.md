@@ -1524,7 +1524,7 @@ Calling `sql.end()` will reject new queries and return a Promise which resolves 
 } // sql.end() has been awaited here
 ```
 
-For scripts that should exit when their work is done, without calling `sql.end()`, `unref_sockets: true` stops idle connections from keeping the process alive, like `allowExitOnIdle` in node-postgres. Connections with queries in flight still do, and so do queries that wait for a connection, and connections that are closing, so an `await sql.end()` settles before the process exits. The pool may also be opening a connection that no query waits for: that keeps the process alive only while the TCP connection is being opened, which takes `connect_timeout` at most for each host. To exit sooner in that case too, call `sql.end()`.
+For scripts that should exit when their work is done, without calling `sql.end()`, `unref_sockets: true` stops idle connections from keeping the process alive, like `allowExitOnIdle` in node-postgres. Connections with queries in flight still do, and so do queries that wait for a connection, and connections that are closing, so an `await sql.end()` settles before the process exits. The pool may also be opening a connection in the background, without a query that waits for it. That keeps the process alive only until TCP has connected or failed to, which `connect_timeout` limits. To exit sooner in that case too, call `sql.end()`.
 
 With `min`, the pool keeps that many connections open once it has been used, and `idle_timeout` closes connections only above that number. `sql.close()` lets them close; the next query opens them again.
 
