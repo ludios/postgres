@@ -957,6 +957,22 @@ export class Pool {
 		}
 	}
 
+	/**
+	 * @returns whether a job that finds every connection busy should wait, so that #grow() opens
+	 *   another, rather than go on a busy one. In an outage, a job waits only to make #grow() begin
+	 *   an attempt that is due, and the jobs otherwise share the open connections, as they do in a
+	 *   pool that has `max`: until the next attempt is due, and while it is in progress.
+	 */
+	#should_grow() {
+		if (this.#connections.size + this.#opening >= this.#options.max) {
+			return false;
+		}
+		return (
+			this.#outage === null ||
+			(this.#opening === 0 && this.#timers.now() >= this.#outage.next_attempt)
+		);
+	}
+
 	#pick(job: Job) {
 		const statement = job.kind === "query" ? job.statement : null,
 			any = !statement || !statement.name;
@@ -979,7 +995,7 @@ export class Pool {
 			return best;
 		}
 
-		if (this.#connections.size + this.#opening < this.#options.max && this.#outage === null) {
+		if (this.#should_grow()) {
 			return null;
 		}
 

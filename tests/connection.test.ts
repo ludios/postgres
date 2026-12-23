@@ -1662,6 +1662,32 @@ test("Connection attempts that fail together count as one failure in a row", asy
 	expect([codes, together, retries, x]).toEqual([Array(4).fill("DOWN"), 4, [1], 1]);
 }, 3000);
 
+test("A pool whose attempts to open more connections failed grows to `max` once they succeed again (#1395)", async () => {
+	let down = false;
+	await using sql = postgres({
+		...options,
+		max: 4,
+		backoff: 0.05,
+		socket: async () => {
+			if (down) {
+				throw Object.assign(new Error("down"), { code: "DOWN" });
+			}
+			return net.connect(pg_port, "localhost");
+		},
+	});
+	const burst = () => Promise.all(Array.from({ length: 8 }, () => sql`select pg_sleep(0.02)`));
+	await sql`select 1`;
+	down = true;
+	await burst();
+	const limited = sql.stats.connections;
+	down = false;
+	await delay(100);
+	for (let i = 0; i < 20 && sql.stats.connections < 4; i++) {
+		await burst();
+	}
+	expect([limited, sql.stats.connections]).toEqual([1, 4]);
+});
+
 test("Errors from fast failures are separate objects for each query", async () => {
 	await using sql = postgres({ ...options, port: 1 });
 	const errors = [];
