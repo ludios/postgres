@@ -616,23 +616,25 @@ test("A cursor in a transaction canceled with a query written behind it stops at
 });
 
 /**
- * Cancels a cursor while the server works on one of its fetches, and has the cancel request reach
- * the server only 300 ms after the cursor has got that fetch's row. The cursor has 20 rows, gets one
- * per fetch, and each takes the server 100 ms.
+ * Cancels a cursor, and opens the socket of the cancel request only 300 ms after the cursor has got
+ * the row of the fetch that the request should have stopped. The cursor has 20 rows, gets one per
+ * fetch, and takes 500 ms for that fetch and 50 ms for each other one.
  * @param on - what the cursor runs on
  * @param queued - whether to cancel the cursor while it waits behind another query that its
- *   connection has sent, so that the fetch is the cursor's first; otherwise it is the second
- * @returns the last row that the cursor got, and its outcome ("done", or the code of its error)
+ *   connection has sent, so that the request is for its first fetch; otherwise the cursor is
+ *   canceled during its second fetch
+ * @returns the `x` of the last row that the cursor got; its outcome ("done", or the code of its
+ *   error); and how many sockets the pool opened: one, and one more for each cancel request
  */
 async function canceled_late(on: "pool" | "reserved" | "transaction", queued: boolean) {
-	const got_row = Promise.withResolvers<void>();
+	const got_row = Promise.withResolvers<void>(),
+		stopped = queued ? 1 : 2;
 	let sockets = 0;
 	await using pool = postgres({
 		...options,
 		max: 1,
 		socket: async () => {
-			// Every socket after the pool's connection is for a cancel request
-			if (sockets++ > 0) {
+			if (++sockets > 1) {
 				await got_row.promise;
 				await delay(300);
 			}
@@ -642,27 +644,36 @@ async function canceled_late(on: "pool" | "reserved" | "transaction", queued: bo
 
 	const run = async (sql: ISql) => {
 		const [{ pid }] = await sql`select pg_backend_pid() as pid`,
-			query = sql`select x, pg_sleep(0.1) from generate_series(1, 20) as x`,
+			// Without a parameter, for whose type the connection would have to ask the server first
+			query = sql.unsafe(`
+				select x, pg_sleep(case when x = ${stopped} then 0.5 else 0.05 end)
+				from generate_series(1, 20) as x
+			`),
 			cancel = () => until_sleeping(pid).then(() => query.cancel());
-		let last = 0;
+		let last = 0,
+			outcome = "done",
+			cancelled: Promise<unknown> | undefined;
 		if (queued) {
-			void sql`select pg_sleep(0.1)`.execute();
-			void cancel();
+			void sql`select pg_sleep(0.5)`.execute();
+			cancelled = cancel();
 		}
 		try {
 			for await (const [{ x }] of query.cursor(1)) {
 				last = x;
-				if (!queued && x === 1) {
-					void cancel();
+				if (x === 1 && !queued) {
+					// The loop's next fetch begins once this body has ended, and is the one that sleeps for long
+					cancelled = delay(100).then(cancel);
 				}
-				if (x === (queued ? 1 : 2)) {
+				if (x === stopped) {
 					got_row.resolve();
 				}
 			}
 		} catch (e) {
-			return [last, (e as Failure).code];
+			outcome = (e as Failure).code!;
 		}
-		return [last, "done"];
+		got_row.resolve();
+		await cancelled;
+		return [last, outcome, sockets];
 	};
 
 	if (on === "pool") {
@@ -672,36 +683,40 @@ async function canceled_late(on: "pool" | "reserved" | "transaction", queued: bo
 		using reserved = await pool.reserve();
 		return await run(reserved);
 	}
-	let outcome;
-	await pool
+	let result;
+	const ended = await pool
 		.begin(async (tx) => {
-			outcome = await run(tx);
+			result = await run(tx);
 		})
-		.catch(() => {});
-	return outcome;
+		.then(
+			() => "committed",
+			(e) => e.code,
+		);
+	expect(ended).toBe("57014");
+	return result;
 }
 
-test("A cursor canceled during a fetch gets that fetch's rows and no more, also if the fetch finishes before the cancel request lands", async () => {
+test("A cursor canceled during a fetch stops after it, also if the fetch finishes before the cancel request arrives", async () => {
 	const outcomes = await Promise.all([
 		canceled_late("pool", false),
 		canceled_late("reserved", false),
 		canceled_late("transaction", false),
 	]);
 	expect(outcomes).toEqual([
-		[2, "57014"],
-		[2, "57014"],
-		[2, "57014"],
+		[2, "57014", 2],
+		[2, "57014", 2],
+		[2, "57014", 2],
 	]);
 });
 
-test("A cursor canceled behind another query gets its first fetch's rows at most, also if that fetch finishes before the cancel request lands", async () => {
+test("A cursor canceled behind another query stops after its first fetch, also if that fetch finishes before the cancel request arrives", async () => {
 	const outcomes = await Promise.all([
 		canceled_late("reserved", true),
 		canceled_late("transaction", true),
 	]);
 	expect(outcomes).toEqual([
-		[1, "57014"],
-		[1, "57014"],
+		[1, "57014", 2],
+		[1, "57014", 2],
 	]);
 });
 
@@ -727,7 +742,7 @@ test("Canceling a cursor whose next fetch waits behind another query closes it, 
 	expect([thrown, outcome, x]).toEqual([["57014", { done: true }], "57014", 1]);
 });
 
-test("A cursor whose cancel request can't be sent stops after the batch that it fetches", async () => {
+test("A cursor whose cancel request can't be sent stops after the fetch that is in flight", async () => {
 	let sockets = 0,
 		calls = 0;
 	await using sql = postgres({
@@ -742,7 +757,7 @@ test("A cursor whose cancel request can't be sent stops after the batch that it 
 		},
 	});
 	const [{ pid }] = await sql`select pg_backend_pid() as pid`,
-		query = sql`select pg_sleep(0.1) from generate_series(1, 5)`,
+		query = sql`select pg_sleep(0.3) from generate_series(1, 5)`,
 		code = (e: Failure) => e.code,
 		outcome = query
 			.cursor(1, () => {
