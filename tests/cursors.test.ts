@@ -229,6 +229,35 @@ test("Async iterator cursor surfaces an error arriving between batches", async (
 	expect(code).toBe("22012");
 });
 
+test("An async iterator cursor returned during a fetch gets that fetch's rows, then frees its connection", async () => {
+	await using sql = postgres({ ...options, max: 1 });
+	const early = async (sql: ISql) => {
+		const cursor = sql`select x from generate_series(1, 5) as x`.cursor(1),
+			iterator = cursor[Symbol.asyncIterator]();
+		await iterator.next();
+		const second = iterator.next();
+		await iterator.return!();
+		return [
+			await second,
+			await iterator.next(),
+			await Promise.race([sql`select 'free' as x`, delay(2000).then(() => "hung")]),
+		];
+	};
+	const outcomes = [await early(sql)];
+	const reserved = await sql.reserve();
+	outcomes.push(await early(reserved));
+	reserved.release();
+	outcomes.push(await sql.begin(early));
+	const expected = [{ value: [{ x: 2 }], done: false }, { done: true }, [{ x: "free" }]];
+	expect(outcomes).toEqual([expected, expected, expected]);
+});
+
+test("An async iterator cursor returned before its first next() doesn't run its query", async () => {
+	const iterator = sql`select 1 / 0`.cursor(1)[Symbol.asyncIterator]();
+	await iterator.return!();
+	expect(await iterator.next()).toEqual({ done: true });
+});
+
 test("A cursor in a transaction that resumes while another query waits on its description gives each its own answer", async () => {
 	await using sql = postgres(options);
 	const out: unknown[] = [];

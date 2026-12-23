@@ -470,7 +470,9 @@ export class Query extends Promise<any> {
 
 		let prev: ((value?: unknown) => void) | undefined,
 			// The error that failed the query while the loop's body ran, for the next next() to throw
-			failure: { error: unknown } | null = null;
+			failure: { error: unknown } | null = null,
+			// Whether return() was called: the cursor then closes after the batch that it fetches, if any
+			returned = false;
 		// The query's own promise settles too, for what waits on it: a transaction counts a query that
 		// failed, and a reserved connection sends its next query once this one has ended. Its
 		// rejection is for the iterator to throw, so it is handled here, through Promise's then(),
@@ -485,7 +487,7 @@ export class Query extends Promise<any> {
 						failure = null;
 						return Promise.reject(error);
 					}
-					if (this.executed && !this.active) {
+					if (returned || (this.executed && !this.active)) {
 						return { done: true };
 					}
 
@@ -498,7 +500,7 @@ export class Query extends Promise<any> {
 						this.cursor_fn = (value) => {
 							waiting = false;
 							resolve({ value, done: false });
-							return new Promise((r) => (prev = r));
+							return returned ? CLOSE : new Promise((r) => (prev = r));
 						};
 						this.fulfil = (x) => {
 							fulfil(x);
@@ -517,6 +519,7 @@ export class Query extends Promise<any> {
 					return promise;
 				},
 				return() {
+					returned = true;
 					if (prev) {
 						prev(CLOSE);
 					}

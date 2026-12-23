@@ -119,7 +119,7 @@ The open issues and pull requests were triaged into 33 correctness bugs, each wi
 - `query.cancel()` stops a COPY whose query has already resolved with its stream; it used to do nothing and return a promise that never settled. It fails the stream with a 57014 error, and it stops a `copy ... from stdin` with CopyFail, because the server holds back a cancel request while it waits for COPY data.
 - Destroying a COPY BOTH stream (the stream of `START_REPLICATION`) ends the COPY with CopyDone. It used to send CopyFail, which the server takes as a FATAL error that closes the connection.
 - `target_session_attrs` may be `any`, in the options, the url or `PGTARGETSESSIONATTRS`, as in libpq: any server will do, as when the option is not set. v3 threw.
-- **Fixes ported from upstream's 4.1.0 to 4.3.0**, with the upstream issue:
+- **Fixes ported from upstream's 4.1.0 to 4.3.0, and from after 4.3.0**, with the upstream issue:
   - With an IP host, a connection upgraded to TLS checks the certificate against the IP; Node.js 22 and 24 checked it against `localhost` (#1309).
   - `user`, `password` and `dbname` in the query of a url are read as libpq reads them, which decodes only percent escapes, instead of being sent to the server as settings (#1389).
   - A value typed with `sql.typed()` is written as its own type when the server types the other parameters; JSON typed as `unknown` (705) for a `jsonb` parameter was stored as a JSON string (#1334).
@@ -140,6 +140,7 @@ The open issues and pull requests were triaged into 33 correctness bugs, each wi
   - On Cloudflare Workers, the next query waits for one whose parameter types were described, which Hyperdrive needs (#1319, #1388), and a failed sign-in keeps its own error (#1349).
   - On Deno, startup holds what arrives while it hands the socket over, instead of pausing the socket, which corrupted later TLS reads, and `onread` is used only from Deno 2.8 (#1346).
   - The package includes `UNLICENSE` (#1339).
+  - Calling `return()` on a cursor's async iterator while its `next()` waits for a batch (which a `for await` loop never does) closes the cursor after that batch, instead of hanging its connection.
 
 ### Performance
 
