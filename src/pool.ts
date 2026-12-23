@@ -544,7 +544,9 @@ export class Pool {
 	// it: max_pipeline, but at least 1. A lease's queries go to its connection without this limit.
 	readonly #max_inflight: number;
 	readonly #signal: Signal = { aborted: false, sockets: new Set() };
-	readonly #replacing: number[] = [];
+	// The indexes of the hosts that the next connections try first, the next connection's first: see
+	// #replace()
+	#replacing: number[] = [];
 	// The pool's target, as its log lines name it
 	readonly #where: string;
 	// Counts the waits for a connection that timed out, for the lines about them
@@ -1949,6 +1951,28 @@ export class Pool {
 	}
 
 	/**
+	 * Has a later connection, which takes the place of one that closed, try the next host first.
+	 * @param host - the index of the closed connection's host
+	 * @param failed - whether the connection closed while it waited for the pool's types. The pool then
+	 *   gives up after as many such failures in a row as there are hosts (see #attempted()), so the
+	 *   very next attempt tries the next host, and the others that were to try `host` first do too:
+	 *   otherwise, connections that closed together would have the pool try one host again and again
+	 *   before it has tried them all.
+	 */
+	#replace(host: number, failed: boolean) {
+		const next = (host + 1) % (this.#options.path ? 1 : this.#options.host.length);
+		if (failed) {
+			this.#replacing = [next, ...this.#replacing.map((x) => (x === host ? next : x))];
+			this.#replacing.splice(this.#options.max);
+			return;
+		}
+		this.#replacing.push(next);
+		if (this.#replacing.length > this.#options.max) {
+			this.#replacing.shift();
+		}
+	}
+
+	/**
 	 * @param c - the connection that closed
 	 * @param error - the error that says that `c` closed (which no query's properties were added to)
 	 * @param lease_error - the error that `c`'s lease (if any) rejects with instead of `error`, or
@@ -1962,16 +1986,14 @@ export class Pool {
 			this.#reconnect = true;
 		}
 		// An orderly close is one that the pool asked for, not a failed attempt to open a connection
-		if (c.loading && !orderly && !this.#signal.aborted) {
+		const failed = c.loading && !orderly && !this.#signal.aborted;
+		if (failed) {
 			const { cause } = error,
 				fatal = cause instanceof PostgresError && !answered(cause);
 			this.#attempted(copy_error(error), fatal ? copy_error(cause) : null);
 		}
 		if (!this.#ending) {
-			this.#replacing.push((c.index + 1) % (this.#options.path ? 1 : this.#options.host.length));
-		}
-		if (this.#replacing.length > this.#options.max) {
-			this.#replacing.shift();
+			this.#replace(c.index, failed);
 		}
 		c.retired.forEach((r) => r());
 		if (c.idle_timer) {

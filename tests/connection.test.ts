@@ -936,19 +936,31 @@ test("A FATAL error that ends the type load rejects the queries that wait while 
 	expect(await query).toBe("08P01");
 });
 
-test("A type load that a FATAL error ends on each of two hosts is read again on the third", async () => {
-	const servers = [await refusing_server(), await refusing_server()];
-	await using _close = defer(() => servers.forEach((server) => server.close()));
-	await using proxy = await proxy_to_server();
-	await using pool = postgres({
-		...options,
-		host: ["127.0.0.1", "127.0.0.1", proxy.host],
-		port: [...servers.map(port_of), proxy.port],
-		max: 1,
-	});
+// The connections of queries made at once all go to the first host, and close together
+test.each([1, 4])(
+	"A type load that a FATAL error ends on each of two hosts is read again on the third (queries at once: %i)",
+	async (queries) => {
+		const servers = [await refusing_server(), await refusing_server()];
+		await using _close = defer(() => servers.forEach((server) => server.close()));
+		await using proxy = await proxy_to_server();
+		await using pool = postgres({
+			...options,
+			host: ["127.0.0.1", "127.0.0.1", proxy.host],
+			port: [...servers.map(port_of), proxy.port],
+			max: queries,
+		});
+		const results = await Promise.all(
+			Array.from({ length: queries }, () =>
+				pool`select 1 as x`.then(
+					([row]) => row.x,
+					(e) => e.code,
+				),
+			),
+		);
 
-	expect((await pool`select 1 as x`)[0].x).toBe(1);
-});
+		expect(results).toEqual(Array(queries).fill(1));
+	},
+);
 
 /**
  * @param answer - `(socket, text) => void` answers a simple query, whose message has `text`
