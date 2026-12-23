@@ -227,7 +227,7 @@ export class Query extends Promise<any> {
 	declare connection: Connection | null | undefined;
 	/** Whether cancel() came before the query reached a connection: the pool refuses it then */
 	declare cancelled: boolean | undefined;
-	/** For a cursor that cancel() was called for: the error that it fails with at its next step */
+	/** For a canceled cursor: the error that it fails with instead of taking its next step */
 	declare aborted: Failure | null | undefined;
 	/** When run() was called, by the options' `timers.now()`; null until then */
 	declare started: number | null;
